@@ -1,0 +1,16 @@
+{
+  "id": "hishamkassim/kaggle-api-server-kaggle",
+  "title": "kaggle_api_server_Kaggle",
+  "code_file": "kaggle-api-server.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": []
+}

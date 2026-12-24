@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: kaggle-control
+    runtime: docker
+    plan: free
+    region: frankfurt
+    rootDir: control
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: KAGGLE_ACC1_USERNAME
+        sync: false
+      - key: KAGGLE_ACC1_TOKEN
+        sync: false
+      - key: KAGGLE_ACC1_SLUG
+        sync: false
+      - key: KAGGLE_ACC1_AGENT_TOKEN
+        sync: false
+      - key: KAGGLE_ACC2_USERNAME
+        sync: false
+      - key: KAGGLE_ACC2_TOKEN
+        sync: false
+      - key: KAGGLE_ACC2_SLUG
+        sync: false
+      - key: KAGGLE_ACC2_AGENT_TOKEN
+        sync: false
+      - key: NGROK_AUTH_TOKEN
+        sync: false
+      - key: NGROK_STATIC_DOMAIN
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: API_KEY
+        sync: false
+      - key: DASHBOARD_TOKEN
+        sync: false
+      - key: EMBED_NGROK
+        value: "1"
+      - key: KEEPER_AUTOSTART
+        value: "0"
+      - key: DATA_DIR
+        value: /tmp/kaggle-control-data

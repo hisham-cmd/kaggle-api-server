@@ -1,3 +1,8 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.env
+control/.venv/
+control/data/
+control/.uv-cache/
+.DS_Store

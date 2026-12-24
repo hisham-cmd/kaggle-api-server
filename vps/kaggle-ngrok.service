@@ -1,0 +1,15 @@
+[Unit]
+Description=ngrok fixed tunnel for Kaggle Control
+After=network-online.target kaggle-control.service
+Wants=network-online.target kaggle-control.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/kaggle-control.env
+ExecStart=/usr/local/bin/ngrok http 127.0.0.1:${CONTROL_PORT} --config /etc/ngrok.yml --domain ${NGROK_STATIC_DOMAIN} --log stdout
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

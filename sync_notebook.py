@@ -100,11 +100,14 @@ def remote_metadata(client: httpx.Client, username: str, token: str, slug: str, 
         if r.status_code == 200:
             md = (r.json() or {}).get("metadata") or {}
             if md:
+                shape = str(md.get("machineShape") or "").strip()
+                if shape.lower() in ("none", "null"):
+                    shape = ""
                 return {
                     "title": md.get("title") or title_fallback,
                     "language": md.get("language") or "python",
                     "kernelType": md.get("kernelType") or "notebook",
-                    "machineShape": md.get("machineShape") or "",
+                    "machineShape": shape,
                     "datasetDataSources": md.get("datasetDataSources") or [],
                     "kernelDataSources": md.get("kernelDataSources") or [],
                     "competitionDataSources": md.get("competitionDataSources") or [],
@@ -168,8 +171,8 @@ def sync_account(env: dict[str, str], index: int, execution: str) -> bool:
             "enableInternet": True,
             "kernelExecutionType": execution,
         }
-        if md.get("machineShape"):
-            payload["machineShape"] = md["machineShape"]
+        # GPU T4 x2 هو الشكل الافتراضي لحسابات Kaggle المجانية
+        payload["machineShape"] = md.get("machineShape") or "NvidiaTeslaT4"
         for key in (
             "datasetDataSources",
             "kernelDataSources",

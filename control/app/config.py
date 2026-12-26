@@ -41,13 +41,6 @@ def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = _env(name)
-    if not raw:
-        return default
-    return raw.lower() in ("1", "true", "yes", "on")
-
-
 def _env_int(name: str, default: int) -> int:
     try:
         return int(_env(name) or default)
@@ -110,10 +103,8 @@ class Settings:
     public_url: str = field(default_factory=lambda: _env("PUBLIC_URL", "https://armful-spew-poking.ngrok-free.dev").rstrip("/"))
     port: int = field(default_factory=lambda: _env_int("CONTROL_PORT", 8787))
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR") or (CONTROL_DIR / "data")).expanduser())
-    keeper_autostart: bool = field(default_factory=lambda: _env_bool("KEEPER_AUTOSTART", False))
     kaggle_poll_seconds: int = field(default_factory=lambda: _env_int("KAGGLE_POLL_SECONDS", 20))
     agent_stale_seconds: int = field(default_factory=lambda: _env_int("AGENT_STALE_SECONDS", 45))
-    keeper_interval_seconds: int = field(default_factory=lambda: _env_int("KEEPER_INTERVAL_SECONDS", 8))
     default_policy: str = field(default_factory=lambda: _env("PREFERRED_ACCOUNT", "auto"))
 
     def account(self, key: str) -> Account | None:

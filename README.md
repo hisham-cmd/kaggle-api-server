@@ -2,7 +2,7 @@
 
 وكيل LLM احترافي يعمل داخل **Kaggle Notebook** ويوفّر **واجهة متوافقة مع OpenAI** عبر **رابط ثابت واحد** يديره خادم تحكم على VPS. الـ Notebooks تتصل بالخادم خارجياً (WebSocket)، لذلك لا يوجد ngrok داخل Kaggle ولا روابط عشوائية، ولا تتأثر الجلسة بإغلاق متصفحك أو انقطاع الإنترنت.
 
-An OpenAI-compatible LLM API on Kaggle (GPU T4 x 2, Ollama) behind **one fixed URL** managed by a VPS control server, with two-account failover and a Playwright session keeper.
+An OpenAI-compatible LLM API on Kaggle (GPU T4 x 2, Ollama) behind **one fixed URL** managed by a VPS control server, with two-account failover.
 
 ## كيف تحل المشكلة؟
 
@@ -13,7 +13,7 @@ An OpenAI-compatible LLM API on Kaggle (GPU T4 x 2, Ollama) behind **one fixed U
 VPS:  ngrok (نطاق ثابت)  →  Kaggle Control
         │                      ├─ /v1/*     توجيه الطلبات + تحويل تلقائي
         │                      ├─ /         لوحة التحكم
-        │                      ├─ /api/*    حالة الحسابات والطابور
+        │                      ├─ /api/*    حالة الحسابات والتحكم
         │                      └─ /agent/ws استقبال الوكلاء
         ▲  WebSocket خارجي (بدون منافذ أو روابط عامة داخل Kaggle)
         ├── Kaggle Notebook 1  (hishamkassim)  — نشط / جاهز
@@ -22,7 +22,7 @@ VPS:  ngrok (نطاق ثابت)  →  Kaggle Control
 
 - **لا تعارض على النطاق الثابت:** ngrok الثابت يعمل على VPS فقط (نسخة واحدة). الـ Notebooks لا تشغّل ngrok.
 - **تبديل تلقائي:** إذا انقطع الحساب النشط، الطلب التالي يذهب فوراً للحساب الآخر الجاهز — **بنفس الرابط وبنفس المفتاح**، دون إعادة ربط البرامج.
-- **لا فقدان للطابور:** متصفح Chromium يعمل داخل VPS ويفتح صفحة الـ Notebook ويضغط Run All ويُبقيها حية. إغلاق متصفحك أو انقطاع الإنترنت عندك لا يؤثر.
+- **تشغيل الـ Notebook عن بُعد:** زر «تشغيل الكل» في بطاقة الحساب يشغّل الـ Notebook كاملاً (Save & Run All) عبر Kaggle API مباشرة (بدون متصفح). إغلاق متصفحك أو انقطاع الإنترنت عندك لا يؤثر.
 - **حسابان في وقت واحد:** شغّل الـ Notebook في الحسابين. الخادم يوجّه الطلبات للحساب النشط فقط، والآخر يبقى جاهزاً كاحتياطي (Standby) ويستلم الحركة لحظة انقطاع الأول.
 
 > ملاحظة: اقتراح «تشغيل الحساب الثاني حتى الخلية [4] فقط ثم إكمال الباقي عند الانقطاع» لم يعد مطلوباً. شغّل الـ Notebook كاملاً في الحسابين؛ الخادم يمنع إرسال أي طلب للحساب الاحتياطي ويحوّل إليه تلقائياً عند الحاجة، وهذا أسرع وأنظف من الضغط على خلايا محددة من المتصفح.
@@ -31,9 +31,9 @@ VPS:  ngrok (نطاق ثابت)  →  Kaggle Control
 
 | الخيار | المواصفات المجانية | الملاحظات |
 |---|---|---|
-| **Oracle Cloud Always Free — Ampere A1 (ARM)** ⭐ الموصى به | 2 OCPU + 12 GB RAM (حتى نسختين)، 200 GB تخزين، 10 TB خروج شهرياً، بدون تاريخ انتهاء | يحتاج بطاقة للتحقق. Oracle قد تستعيد النسخة الخاملة 7 أيام — المراقب الذي يعمل 24/7 يمنع ذلك. اختر Ubuntu 24.04 (aarch64). Playwright يدعم Chromium على Linux ARM64. |
-| Google Cloud Free Tier | e2-micro (1 GB RAM)، 30 GB قرص، مجاني دائماً | في 3 مناطق أمريكية فقط. 1 GB ضيق لمتصفحين؛ يكفي حساب واحد مع Swap. |
-| **Render Free** — النفق + اللوحة | 0.1 CPU / 512 MB RAM، يتوقف بعد 15 دقيقة بلا طلبات، قرص مؤقت | مناسب للنفق الثابت واللوحة والتحويل التلقائي فقط. لا يكفي لمراقب Chromium. لا يحتاج بطاقة. |
+| **Oracle Cloud Always Free — Ampere A1 (ARM)** ⭐ الموصى به | 2 OCPU + 12 GB RAM (حتى نسختين)، 200 GB تخزين، 10 TB خروج شهرياً، بدون تاريخ انتهاء | يحتاج بطاقة للتحقق. Oracle قد تستعيد النسخة الخاملة بعد 7 أيام بلا استخدام. اختر Ubuntu 24.04 (aarch64). |
+| Google Cloud Free Tier | e2-micro (1 GB RAM)، 30 GB قرص، مجاني دائماً | في 3 مناطق أمريكية فقط. 1 GB يكفي لخادم التحكم. |
+| **Render Free** — النفق + اللوحة | 0.1 CPU / 512 MB RAM، يتوقف بعد 15 دقيقة بلا طلبات، قرص مؤقت | مناسب للنفق الثابت واللوحة والتحويل التلقائي. لا يحتاج بطاقة. |
 | AWS / Azure | رصيد تجريبي فقط (6–12 شهراً) | ليس مجانياً دائماً. |
 
 روابط: <https://www.oracle.com/cloud/free/> · <https://cloud.google.com/free/docs/compute-getting-started>
@@ -67,10 +67,9 @@ sudo bash vps/setup.sh
 | `API_KEY` | مفتاح العملاء أمام `/v1/*` — أبقِه نفس المفتاح القديم حتى لا تتغير إعدادات البرامج. |
 | `DASHBOARD_TOKEN` | رمز الدخول للوحة التحكم (اقترح `dsh_` + قيمة عشوائية طويلة). |
 | `CONTROL_PORT` | منفذ الخادم المحلي (افتراضي `8787`). |
-| `KEEPER_AUTOSTART` | `1` لتشغيل مراقب الجلسة تلقائياً لكل حساب عند إقلاع الخدمة. |
 
-`vps/setup.sh` يقوم بـ: تثبيت `uv`، إنشاء venv وتثبيت المتطلبات، تثبيت Playwright Chromium (مع مكتبات النظام)، تثبيت ngrok agent، ونسخ الخدمتين إلى systemd:
-- `kaggle-control.service` — خادم التحكم (FastAPI + Playwright + اللوحة).
+`vps/setup.sh` يقوم بـ: تثبيت `uv`، إنشاء venv وتثبيت المتطلبات، تثبيت ngrok agent، ونسخ الخدمتين إلى systemd:
+- `kaggle-control.service` — خادم التحكم (FastAPI + اللوحة).
 - `kaggle-ngrok.service` — نفق النطاق الثابت إلى المنفذ `8787` محلياً.
 
 متابعة السجلات: `journalctl -u kaggle-control -f` و `journalctl -u kaggle-ngrok -f`.
@@ -86,16 +85,19 @@ sudo bash vps/setup.sh
 
 قيود الخطة المجانية على Render:
 - 0.1 CPU و 512 MB RAM. الخدمة تتوقف بعد 15 دقيقة بلا أي طلبات (بما فيها رسائل WebSocket)، وتعود عند أول طلب على `onrender.com` خلال دقيقة تقريباً.
-- القرص مؤقت: تُفقد ملفات `control/data` (الكوكيز واللقطات) عند التوقف أو إعادة النشر.
-- لذلك `KEEPER_AUTOSTART=0` على Render: **النفق واللوحة والتحويل التلقائي تعمل، لكن مراقب المتصفح (Playwright) لا يُنصح به على الخطة المجانية** لأن الذاكرة لا تكفي. لمراقب يعمل 24/7 استخدم VPS المجاني (Oracle) أو خطة Render مدفوعة (`1c-2g` + قرص دائم على `/var/data` مع `DATA_DIR=/var/data` و `KEEPER_AUTOSTART=1`).
+- القرص مؤقت: يُفقد ملف `control/data/ui_state.json` (سياسة التوجيه المفضّلة) عند التوقف أو إعادة النشر.
 - **إبقاء الخدمة مستيقظة:** ما دام أي Notebook وكيل متصلاً، نبضاته تُبقي Render نشطة. إذا نامت الخدمة، افتح لوحة `onrender.com` لإيقاظها ثم يتصل الوكلاء تلقائياً. (اختياري) أضف Secret باسم `CONTROL_WS_URL` قيمته `wss://kaggle-control.onrender.com/agent/ws` في Kaggle ليوقظ الوكلاء الخدمة مباشرة عند إعادة المحاولة.
 
 ## إعداد الـ Notebook على Kaggle (لكل حساب)
 
-1. حدّث `kaggle-api-server.ipynb` في حساب Kaggle من هذا المستودع (أو ألصق الخلايا الجديدة). الإعدادات: **GPU T4 x 2** و **Internet: On**.
-2. أضف Secret باسم `AGENT_TOKEN` يحمل توكن الوكيل الخاص بهذا الحساب:
-   - في اللوحة: بطاقة الحساب → **إعداد الـ Notebook** → انسخ قيمة `AGENT_TOKEN`.
-   - في Kaggle: **Add-ons → Secrets → Add secret** → Label: `AGENT_TOKEN` → الصق القيمة → **Attach to notebook**.
+1. زامن الدفتر مع Kaggle (يضبط **GPU T4 x 2** و **Internet: On** و **private** تلقائياً):
+   ```bash
+   uv run --project control python sync_notebook.py all QUICK_SAVE
+   # للتشغيل فوراً: uv run --project control python sync_notebook.py acc1 SAVE_AND_RUN_ALL
+   ```
+   السكربت يحقن توكن الوكيل (`AGENT_TOKEN`) ومفاتيح `HF_TOKEN` و`API_KEY` في نسخة كل حساب على Kaggle فقط — لا تُكتب هذه القيم في أي ملف داخل المستودع.
+2. (اختياري) أضف Kaggle Secrets بـ `AGENT_TOKEN` أو `HF_TOKEN` أو `API_KEY` لتجاوز القيم المحقونة، و`CONTROL_WS_URL` لتغيير عنوان خادم التحكم.
+   - يتصل الوكيل افتراضياً مباشرة بخادم التحكم (`wss://kaggle-control.onrender.com/agent/ws`) ليوقظ Render المجاني عند نومه، ثم يعود تلقائياً إلى الرابط الثابت عند تعذّر ذلك.
 3. شغّل الخلايا بالترتيب (أو Run All). الخلايا:
    - `[1]` GPU والبيئة وإعدادات خادم التحكم.
    - `[2]` تثبيت Ollama — بدون ngrok/cloudflared.
@@ -113,11 +115,7 @@ sudo bash vps/setup.sh
 
 - **الرابط الثابت وسياسة التوجيه:** «تلقائي» يثبّت الحساب الجاهز، وينقل الحركة فوراً للآخر عند الانقطاع. يمكنك تفضيل حساب معيّن يدوياً.
 - **حالة Kaggle (API):** تُقرأ دورياً لكل حساب عبر مفتاح `KGAT` (آخر تشغيل مسجّل).
-- **مراقب الجلسة (VPS):**
-  1. **كوكيز الدخول:** افتح kaggle.com في متصفحك وسجّل الدخول، ثم `F12 → Network → أي طلب على kaggle.com → Request Headers → انسخ قيمة cookie` والصقها في اللوحة. تُحفظ على خادمك فقط وتُطبَّق فوراً.
-  2. **تشغيل المراقب:** يفتح Chromium صفحة الـ Notebook داخل VPS (بدون شاشة) ويعرض لقطة شاشة دورية.
-  3. **تشغيل الكل (Run All):** يضغط زر Run All داخل الصفحة. راقب حالة الطابور (مثلاً «الترتيب: 1045») من اللوحة. أبقِ المراقب يعمل — إغلاق جهازك لا يؤثر.
-  4. شغّل المراقب في الحسابين. ابدأ التشغيل في الحساب الذي طابوره أقصر/فارغ، والآخر يبقى جاهزاً للتبديل التلقائي.
+- **تشغيل الكل (Run All):** زر داخل بطاقة الحساب يشغّل الـ Notebook المحفوظ على Kaggle من أوله إلى آخره (Save & Run All) عبر Kaggle API باستخدام مفتاح الحساب، ويظهر أي خطأ في البطاقة مع سجل التشغيل. شغّل الـ Notebook في الحسابين؛ الخادم يوجّه الطلبات للحساب الجاهز ويحوّل تلقائياً عند الانقطاع.
 - **سجل الطلبات والأحداث:** يوضح الحساب الذي خدم كل طلب، وحالات التحويل التلقائي.
 
 ## الملفات
@@ -126,10 +124,11 @@ sudo bash vps/setup.sh
 |---|---|
 | [`kaggle-api-server.ipynb`](./kaggle-api-server.ipynb) | الدفتر (يُشغَّل على Kaggle). |
 | [`build_notebook.py`](./build_notebook.py) | مولّد الدفتر: `python build_notebook.py`. |
-| [`control/`](./control) | خادم التحكم: `app/main.py` (API والتوجيه)، `app/hub.py` (بروتوكول الوكلاء والتحويل التلقائي)، `app/browser.py` (مراقب Playwright)، `app/accounts.py` (Kaggle API)، `app/static/` (اللوحة). |
+| [`sync_notebook.py`](./sync_notebook.py) | مزامنة الدفتر مع حساب Kaggle (حقن مفاتيح الحساب في نسخة Kaggle + SaveKernel). |
+| [`control/`](./control) | خادم التحكم: `app/main.py` (API والتوجيه)، `app/hub.py` (بروتوكول الوكلاء والتحويل التلقائي)، `app/accounts.py` (Kaggle API)، `app/static/` (اللوحة). |
 | [`vps/setup.sh`](./vps/setup.sh) | تجهيز VPS Ubuntu وتثبيت الخدمات. |
 | [`vps/kaggle-control.service`](./vps/kaggle-control.service) · [`vps/kaggle-ngrok.service`](./vps/kaggle-ngrok.service) | خدمتا systemd. |
-| [`control/Dockerfile`](./control/Dockerfile) · [`control/docker-entrypoint.sh`](./control/docker-entrypoint.sh) | صورة Render: Python + Playwright Chromium + ngrok داخل الحاوية. |
+| [`control/Dockerfile`](./control/Dockerfile) · [`control/docker-entrypoint.sh`](./control/docker-entrypoint.sh) | صورة Render: Python + ngrok داخل الحاوية. |
 | [`render.yaml`](./render.yaml) | تعريف خدمة Render (Docker، خطة free، فرانكفورت). |
 | [`control/tools/mock_agent.py`](./control/tools/mock_agent.py) | وكيل وهمي لاختبار التوجيه والتحويل التلقائي محلياً بدون Kaggle. |
 | [`.env.example`](./.env.example) | نموذج الإعدادات. |
@@ -148,7 +147,6 @@ model   : <MODEL_NAME من الخلية [5]، مثل uncensored:32k>
 ```bash
 cd control
 uv sync
-uv run playwright install chromium      # أو --only-shell chromium
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
 
@@ -164,6 +162,6 @@ uv run python tools/mock_agent.py "$KAGGLE_ACC2_AGENT_TOKEN" --name hishamqasemm
 
 ## الأمان
 
-- `.env` و `control/data/` و `cookies.json` مستثناة من Git. على VPS تُحفظ الإعدادات في `/etc/kaggle-control.env` بصلاحيات `600`.
-- كوكيز Kaggle تعادل تسجيل الدخول لحسابك؛ لا تشاركها. لوحة التحكم محمية بـ `DASHBOARD_TOKEN`.
-- هذا المستودع العام يحتوي مسبقاً على مفاتيح (ngrok / HF / API) داخل `build_notebook.py` القديم. بدّلها بمفاتيح جديدة إن كان المستودع عاماً، ولا ترفع `.env` أبداً.
+- `.env` و `control/data/` مستثناة من Git. على VPS تُحفظ الإعدادات في `/etc/kaggle-control.env` بصلاحيات `600`.
+- مفاتيح `KGAT` تعادل الدخول لحسابك؛ لا تشاركها. لوحة التحكم محمية بـ `DASHBOARD_TOKEN`.
+- أُزيلت المفاتيح المضمّنة سابقاً (HF / API) من `build_notebook.py` والدفتر؛ تبقى في تاريخ Git القديم، لذا بدّلها إن كان المستودع عاماً، ولا ترفع `.env` أبداً.

@@ -278,6 +278,7 @@ class AgentHub:
 
             # response_start received → commit to this agent for the whole stream
             self.sticky_active = session.account_key
+            session.total_requests += 1
             self.total_requests += 1
             if failover:
                 self.total_failovers += 1

@@ -5,11 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PATH="/opt/venv/bin:$PATH"
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
 # uv (same version as local) + ngrok agent v3 for the fixed static domain
@@ -18,8 +17,7 @@ RUN pip install --no-cache-dir uv==0.12.5 \
 
 WORKDIR /app/control
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev \
- && /opt/venv/bin/playwright install --with-deps chromium
+RUN uv sync --frozen --no-dev
 
 COPY app ./app
 COPY docker-entrypoint.sh /usr/local/bin/kaggle-entrypoint

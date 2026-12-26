@@ -44,9 +44,9 @@ MD0 = r'''# 🚀 وكيل LLM احترافي على Kaggle — رابط ثابت
 
 ### ⚠️ إعدادات Kaggle قبل البدء:
 1. **Accelerator**: `GPU T4 x 2` — **Internet**: `On`.
-2. **Secrets** (Add-ons → Secrets → Add secret ثم Attach to notebook):
-   - `AGENT_TOKEN`: توكن وكيل هذا الحساب (من لوحة التحكم → إعداد الـ Notebook). لكل حساب توكنه الخاص.
-   - (اختياري) `CONTROL_WS_URL`: لتغيير عنوان خادم التحكم.
+2. **التوكنات:** تُحقن تلقائياً في نسخة كل حساب عند مزامنة الدفتر مع Kaggle عبر `sync_notebook.py` — لا حاجة لإضافتها يدوياً.
+   - (اختياري) Kaggle Secrets: `AGENT_TOKEN` و `HF_TOKEN` و `API_KEY` لتجاوز القيم المحقونة، و`CONTROL_WS_URL` لتغيير عنوان خادم التحكم.
+   - الاتصال الافتراضي للوكيل مباشر بخادم التحكم (`wss://kaggle-control.onrender.com/agent/ws`) مع بديل تلقائي عبر الرابط الثابت.
 3. شغّل الخلايا بالترتيب. الخلية الأخيرة `[8]` حلقة بقاء — اتركها تعمل.
 4. لا تشغّل ngrok داخل Kaggle: الرابط الثابت الوحيد هو رابط خادم التحكم على VPS.
 '''
@@ -103,17 +103,26 @@ def _get_secret(name, default=""):
     return (os.environ.get(name) or default or "").strip()
 
 
-# ---- خادم التحكم: الرابط الثابت الوحيد (يعمل على VPS) ----
+# ---- القيم الافتراضية الخاصة بهذا الحساب ----
+# تُملأ تلقائياً عند مزامنة الدفتر مع Kaggle (sync_notebook.py) — لا تُحفظ في المستودع
+_DEFAULT_AGENT_TOKEN = ""  # SYNC:AGENT_TOKEN
+_DEFAULT_HF_TOKEN    = ""  # SYNC:HF_TOKEN
+_DEFAULT_API_KEY     = ""  # SYNC:API_KEY
+
+# ---- خادم التحكم: الرابط الثابت الوحيد (يعمل على VPS/Render) ----
 PUBLIC_URL      = _get_secret("PUBLIC_URL", "https://armful-spew-poking.ngrok-free.dev").rstrip("/")
-CONTROL_WS_URL  = _get_secret("CONTROL_WS_URL", PUBLIC_URL.replace("https://", "wss://").replace("http://", "ws://") + "/agent/ws")
-AGENT_TOKEN     = _get_secret("AGENT_TOKEN", "")
-API_KEY         = _get_secret("API_KEY", "kgs_9f2c8e4b7a1d5f3c6b0e8a2d4c7f9b1e")
+# الاتصال المباشر بـ Render يوقظ الخدمة المجانية تلقائياً عند نومها
+CONTROL_WS_URL  = _get_secret("CONTROL_WS_URL", "wss://kaggle-control.onrender.com/agent/ws").rstrip("/")
+AGENT_TOKEN     = _get_secret("AGENT_TOKEN", "") or _DEFAULT_AGENT_TOKEN
+HF_TOKEN        = _get_secret("HF_TOKEN", "") or _DEFAULT_HF_TOKEN
+API_KEY         = _get_secret("API_KEY", "") or _DEFAULT_API_KEY
 
 print()
 print(f"🔗 الرابط الثابت للـ API: {PUBLIC_URL}/v1")
 print(f"🛰️ خادم التحكم (WebSocket): {CONTROL_WS_URL}")
+print(f"🔑 API_KEY: {'موجود' if API_KEY else 'غير موجود'}")
 if AGENT_TOKEN:
-    print("✅ AGENT_TOKEN موجود — الوكيل سيتصل بخادم التحكم في الخلية [6].")
+    print("✅ AGENT_TOKEN جاهز — الوكيل سيتصل بخادم التحكم في الخلية [6].")
 else:
     print("⚠️ AGENT_TOKEN غير موجود! أضف Secret باسم AGENT_TOKEN يحمل توكن هذا الحساب")
     print("   (من لوحة التحكم → إعداد الـ Notebook) ثم أعد تشغيل الخلية [6].")
@@ -214,6 +223,8 @@ env["OLLAMA_NUM_THREADS"] = "2"
 env["OLLAMA_NUM_PARALLEL"] = "1"
 env["OLLAMA_MAX_LOADED_MODELS"] = "1"
 env["OLLAMA_GPU_OVERHEAD"] = "0"
+# توزيع النموذج على كرتي T4 بالتساوي (النموذج أكبر من كرت واحد)
+env["OLLAMA_SCHED_SPREAD"] = "1"
 
 os.system("pkill -f 'ollama serve'")
 time.sleep(1)
@@ -250,7 +261,9 @@ import subprocess
 import datetime
 
 # ============================ الإعدادات ============================
-HF_TOKEN        = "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"
+HF_TOKEN        = globals().get("HF_TOKEN") or _get_secret("HF_TOKEN", "") or ""
+if not HF_TOKEN:
+    print("⚠️ HF_TOKEN غير موجود — سيعمل الدفتر بالسجل الافتراضي دون حفظ الإصدارات.")
 HF_DATASET_REPO = "hisham-cmd/kaggle-uncensored-models"
 STATE_PATH      = (globals().get("WORKDIR") or "/kaggle/working") + "/hf_model_state.json"
 
@@ -649,7 +662,9 @@ import socket
 import json
 import os
 
-API_KEY = "kgs_9f2c8e4b7a1d5f3c6b0e8a2d4c7f9b1e"
+API_KEY = globals().get("API_KEY") or _get_secret("API_KEY", "") or ""
+if not API_KEY:
+    print("⚠️ API_KEY غير موجود — البروكسي سيرفض الطلبات.")
 UPSTREAM_HOST, UPSTREAM_PORT, PROXY_PORT = "127.0.0.1", 11434, 8100
 
 _DROP_HEADERS = {
@@ -808,12 +823,26 @@ import time
 import urllib.parse
 
 _WORKDIR = globals().get("WORKDIR") or "/kaggle/working"
-_CONTROL_WS = globals().get("CONTROL_WS_URL", "wss://armful-spew-poking.ngrok-free.dev/agent/ws")
+_CONTROL_WS = (globals().get("CONTROL_WS_URL") or "wss://kaggle-control.onrender.com/agent/ws").rstrip("/")
+_WS_URLS = []
+for _u in (_CONTROL_WS, "wss://kaggle-control.onrender.com/agent/ws"):
+    if _u and _u not in _WS_URLS:
+        _WS_URLS.append(_u)
+_PUBLIC_WS = (globals().get("PUBLIC_URL") or "").replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
+if _PUBLIC_WS:
+    _PUBLIC_WS += "/agent/ws"
+    if _PUBLIC_WS not in _WS_URLS:
+        _WS_URLS.append(_PUBLIC_WS)
 _AGENT_TOKEN = globals().get("AGENT_TOKEN", "")
 _PROXY_URL = f"http://127.0.0.1:{globals().get('_PROXY_PORT_', 8100)}"
 _PROXY_KEY = globals().get("_API_KEY_", globals().get("API_KEY", ""))
 _MODEL_NAME = globals().get("MODEL_NAME", "uncensored:32k")
 _MODEL_CTX = globals().get("MODEL_NUM_CTX")
+try:
+    import torch as _torch
+    _GPU_NAME = ", ".join(_torch.cuda.get_device_name(i) for i in range(_torch.cuda.device_count())) if _torch.cuda.is_available() else ""
+except Exception:
+    _GPU_NAME = ""
 
 if not _AGENT_TOKEN:
     raise RuntimeError(
@@ -854,16 +883,20 @@ async def _agent_wait_ready(session):
         return False
 
 
-def _agent_ws_url():
-    sep = "&" if "?" in _CONTROL_WS else "?"
-    return _CONTROL_WS + sep + "token=" + urllib.parse.quote(_AGENT_TOKEN)
+def _agent_ws_url(base=None):
+    base = base or _WS_URLS[0]
+    sep = "&" if "?" in base else "?"
+    return base + sep + "token=" + urllib.parse.quote(_AGENT_TOKEN)
 
 
 async def _agent_run():
     backoff = 2
+    ws_index = 0
     while not _AGENT_STATE["stop"]:
+        base = _WS_URLS[ws_index % len(_WS_URLS)]
+        connected_here = False
         try:
-            ws_url = _agent_ws_url()
+            ws_url = _agent_ws_url(base)
             headers = {"ngrok-skip-browser-warning": "true", "User-Agent": "kaggle-agent/2.0"}
             try:
                 ws_cm = _ws_connect(ws_url, ping_interval=20, ping_timeout=20, max_size=None,
@@ -872,6 +905,8 @@ async def _agent_run():
                 ws_cm = _ws_connect(ws_url, ping_interval=20, ping_timeout=20, max_size=None,
                                     open_timeout=25, extra_headers=headers)
             async with ws_cm as ws:
+                ws_index = 0
+                connected_here = True
                 send_lock = asyncio.Lock()
 
                 async def send(obj):
@@ -881,10 +916,10 @@ async def _agent_run():
                 async with aiohttp.ClientSession() as session:
                     ready = await _agent_wait_ready(session)
                     await send({"type": "hello", "model": _MODEL_NAME, "num_ctx": _MODEL_CTX,
-                                "ready": ready, "ts": time.time()})
+                                "ready": ready, "gpu": _GPU_NAME, "ts": time.time()})
                     _AGENT_STATE.update(connected=True, ready=ready, last_hello=time.time(),
                                         last_error=None)
-                    print(f"✅ وكيل VPS متصل بخادم التحكم | جاهز: {ready} | النموذج: {_MODEL_NAME}", flush=True)
+                    print(f"✅ وكيل VPS متصل بخادم التحكم ({base}) | جاهز: {ready} | النموذج: {_MODEL_NAME}", flush=True)
 
                     async def heartbeat_loop():
                         nonlocal ready
@@ -945,12 +980,18 @@ async def _agent_run():
                         hb.cancel()
                         for task in list(tasks):
                             task.cancel()
+            _AGENT_STATE["connected"] = False
+            _AGENT_STATE["ready"] = False
+            print("⚠️ وكيل VPS: أُغلقت جلسة WebSocket — إعادة الاتصال...", flush=True)
+            await asyncio.sleep(2)
             backoff = 2
         except Exception as e:
             _AGENT_STATE["connected"] = False
             _AGENT_STATE["ready"] = False
             _AGENT_STATE["last_error"] = f"{type(e).__name__}: {str(e)[:200]}"
             _AGENT_STATE["reconnects"] += 1
+            if not connected_here:
+                ws_index += 1
             print(f"⚠️ وكيل VPS: انقطع الاتصال ({_AGENT_STATE['last_error']}) — إعادة المحاولة بعد {backoff}s", flush=True)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)

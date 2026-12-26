@@ -8,19 +8,19 @@
 """
 from __future__ import annotations
 
-import asyncio
 import hmac
+import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .accounts import KaggleMonitor
-from .browser import KeeperManager
-from .config import settings
+from .config import Account, settings
 from .hub import AgentHub, NoAgentError
 from .store import read_json, write_json
 
@@ -28,7 +28,6 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 hub: AgentHub | None = None
 monitor: KaggleMonitor | None = None
-keepers: KeeperManager | None = None
 ui_state_path: Path = settings.data_dir / "ui_state.json"
 
 PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
@@ -42,7 +41,7 @@ CORS_HEADERS = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global hub, monitor, keepers, ui_state_path
+    global hub, monitor, ui_state_path
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     ui_state_path = settings.data_dir / "ui_state.json"
 
@@ -54,20 +53,15 @@ async def lifespan(app: FastAPI):
     hub.preferred = pref
 
     monitor = KaggleMonitor(settings.accounts, settings.kaggle_poll_seconds)
-    keepers = KeeperManager(settings, hub)
     app.state.hub = hub
     app.state.monitor = monitor
-    app.state.keepers = keepers
 
     hub.event("تم تشغيل خادم التحكم", "success")
     monitor.start()
     hub.start_watchdog()
-    keepers.start_all_if_autostart()
     try:
         yield
     finally:
-        if keepers is not None:
-            await keepers.shutdown()
         if monitor is not None:
             monitor.stop()
             await monitor.aclose()
@@ -110,11 +104,138 @@ def _require_account(key: str):
         raise HTTPException(status_code=404, detail="account not found")
     return acc
 
+NOTEBOOK_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+)
+
+
+KAGGLE_PULL_URL = "https://www.kaggle.com/api/v1/kernels/pull"
+KAGGLE_SAVE_URL = "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel"
+
+
+def _kaggle_error(resp: httpx.Response) -> str:
+    try:
+        body = resp.json() or {}
+    except Exception:
+        return ""
+    err = body.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or "").strip()
+    if isinstance(err, str):
+        return err.strip()
+    return str(body.get("message") or "").strip()
+
+
+def _notebook_text(source: str) -> str:
+    """تجهيز نص الدفتر للنشر: تنظيف المخرجات ودمج الأسطر (مثل kaggle kernels push)."""
+    try:
+        nb = json.loads(source)
+    except Exception:
+        return source
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+        return source
+    for cell in nb["cells"]:
+        if not isinstance(cell, dict):
+            continue
+        if cell.get("cell_type") == "code" and "outputs" in cell:
+            cell["outputs"] = []
+        if isinstance(cell.get("source"), list):
+            cell["source"] = "".join(cell["source"])
+    return json.dumps(nb)
+
+
+async def run_all_via_api(account: Account) -> tuple[bool, str]:
+    """تشغيل الـ Notebook كاملاً (Save & Run All) عبر Kaggle API — دون أي متصفح.
+
+    نقرأ نسخة الـ notebook الحالية من Kaggle ثم نعيد حفظها وتشغيلها بنوع
+    SAVE_AND_RUN_ALL؛ لأن CreateKernelSession ينشئ جلسة تفاعلية فقط ولا ينفّذ الخلايا.
+    """
+    if not account.token:
+        return False, "لا يوجد token للمفتاح — لا يمكن تشغيل الـ notebook عبر API"
+    if not account.slug:
+        return False, "لا يوجد slug للـ notebook"
+    slug = f"{account.username}/{account.slug}"
+    headers = {
+        "Authorization": f"Bearer {account.token}",
+        "User-Agent": NOTEBOOK_UA,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            pulled = await client.get(
+                KAGGLE_PULL_URL,
+                params={"userName": account.username, "kernelSlug": account.slug},
+                headers=headers,
+            )
+            if pulled.status_code != 200:
+                detail = _kaggle_error(pulled)
+                msg = f"تعذر قراءة الـ notebook من Kaggle (HTTP {pulled.status_code})"
+                if detail:
+                    msg += f" — {detail[:160]}"
+                return False, msg
+            try:
+                data = pulled.json() or {}
+                md = data.get("metadata") or {}
+                source = str((data.get("blob") or {}).get("source") or "")
+            except Exception:
+                md, source = {}, ""
+            if not source.strip():
+                return False, "نسخة الـ notebook على Kaggle فارغة — تعذر تشغيلها"
+
+            payload = {
+                "slug": slug,
+                "newTitle": str(md.get("title") or account.slug),
+                "text": _notebook_text(source),
+                "language": str(md.get("language") or "python"),
+                "kernelType": str(md.get("kernelType") or "notebook"),
+                "kernelExecutionType": "SAVE_AND_RUN_ALL",
+            }
+            for key in ("isPrivate", "enableGpu", "enableTpu", "enableInternet"):
+                if isinstance(md.get(key), bool):
+                    payload[key] = md[key]
+            for key in (
+                "datasetDataSources",
+                "kernelDataSources",
+                "competitionDataSources",
+                "modelDataSources",
+                "categoryIds",
+            ):
+                val = md.get(key)
+                if isinstance(val, list) and val:
+                    payload[key] = val
+
+            resp = await client.post(KAGGLE_SAVE_URL, json=payload, headers=headers)
+    except Exception as e:
+        return False, f"تعذر الاتصال بـ Kaggle API: {str(e)[:120]}"
+
+    if resp.status_code != 200:
+        detail = _kaggle_error(resp)
+        if resp.status_code == 409:
+            return False, "توجد جلسة قيد التشغيل بالفعل لهذا الـ notebook — أعد المحاولة بعد انتهائها"
+        msg = f"فشل تشغيل الـ notebook عبر API (HTTP {resp.status_code})"
+        if detail:
+            msg += f" — {detail[:160]}"
+        return False, msg
+    try:
+        saved = resp.json() or {}
+    except Exception:
+        saved = {}
+    if saved.get("error"):
+        return False, f"فشل تشغيل الـ notebook عبر API — {str(saved.get('error'))[:160]}"
+    ver = saved.get("versionNumber")
+    suffix = f" (الإصدار {ver})" if ver else ""
+    return True, f"تم بدء تشغيل الـ notebook عبر Kaggle API{suffix} — تابع الحالة في بطاقة الحساب"
+
 
 # --------------------------------------------------------------- static / UI
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    token = settings.dashboard_token or ""
+    html = html.replace("@@DASHBOARD_TOKEN@@", token)
+    return Response(content=html, media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/health")
@@ -147,7 +268,6 @@ async def api_auth(request: Request):
 async def api_state():
     agents = hub.agents_snapshot()
     kg = monitor.snapshot()
-    keeper_snaps = keepers.snapshot()
     active = hub.active_info()
     accounts = []
     for acc in sorted(settings.accounts, key=lambda a: a.order):
@@ -159,7 +279,6 @@ async def api_state():
                 "notebook_url": acc.notebook_url,
                 "kaggle": kg.get(acc.key, {}),
                 "agent": agents.get(acc.key, {}),
-                "keeper": keeper_snaps.get(acc.key, {}),
                 "is_active": bool(active and active["account_key"] == acc.key),
                 "is_preferred": hub.preferred == acc.key,
             }
@@ -204,46 +323,13 @@ async def api_refresh():
     return {"ok": True}
 
 
-@app.post("/api/accounts/{key}/keeper", dependencies=[Depends(require_dashboard)])
-async def api_keeper(key: str, request: Request):
-    _require_account(key)
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
-    action = str((payload or {}).get("action") or "")
-    if action == "start":
-        ok, message = keepers.start(key)
-    elif action == "stop":
-        ok, message = await keepers.stop(key)
-    elif action == "run_all":
-        ok, message = await keepers.run_all(key)
-    elif action == "reload":
-        ok, message = await keepers.reload(key)
-    else:
-        raise HTTPException(status_code=400, detail="إجراء غير معروف")
+@app.post("/api/accounts/{key}/run_all", dependencies=[Depends(require_dashboard)])
+async def api_run_all(key: str):
+    acc = _require_account(key)
+    ok, message = await run_all_via_api(acc)
+    if hub is not None:
+        hub.event(f"Run All [{acc.username}]: {message}", "success" if ok else "warn")
     return {"ok": bool(ok), "message": message}
-
-
-@app.post("/api/accounts/{key}/cookies", dependencies=[Depends(require_dashboard)])
-async def api_cookies(key: str, request: Request):
-    _require_account(key)
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
-    cookie = str((payload or {}).get("cookie") or "")
-    keepers.set_cookie(key, cookie)
-    return {"ok": True, "message": "تم حفظ كوكيز الدخول" if cookie.strip() else "تم حذف كوكيز الدخول"}
-
-
-@app.get("/api/accounts/{key}/screenshot", dependencies=[Depends(require_dashboard)])
-async def api_screenshot(key: str):
-    _require_account(key)
-    path = keepers.screenshot_path(key)
-    if path is None:
-        raise HTTPException(status_code=404, detail="لا توجد لقطة شاشة بعد")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/accounts/{key}/agent-config", dependencies=[Depends(require_dashboard)])

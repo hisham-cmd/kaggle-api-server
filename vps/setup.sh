@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================================
 # Kaggle Control — تجهيز VPS (Ubuntu 22.04 / 24.04 — amd64 أو arm64)
-#   - يثبّت uv + Python venv + Playwright Chromium
+#   - يثبّت uv + Python venv
 #   - يثبّت ngrok agent بنطاق ثابت
 #   - ينشئ خدمتين systemd: kaggle-control + kaggle-ngrok
 #
@@ -13,7 +13,6 @@ set -euo pipefail
 APP_DIR=/opt/kaggle-control
 DATA_DIR=/var/lib/kaggle-control
 ENV_FILE=/etc/kaggle-control.env
-BROWSERS_DIR=$APP_DIR/browsers
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
@@ -42,7 +41,6 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE"
 grep -q '^CONTROL_PORT=' "$ENV_FILE" || echo 'CONTROL_PORT=8787' >> "$ENV_FILE"
-grep -q '^KEEPER_AUTOSTART=' "$ENV_FILE" || echo 'KEEPER_AUTOSTART=1' >> "$ENV_FILE"
 set -a
 # shellcheck disable=SC1090
 source <(tr -d '\r' < "$ENV_FILE")
@@ -62,18 +60,16 @@ if [[ "$SRC_DIR" != "$APP_DIR" ]]; then
     "$SRC_DIR"/ "$APP_DIR"/
 fi
 
-echo "==> [5/6] تثبيت Python venv + Playwright Chromium"
+echo "==> [5/6] تثبيت Python venv"
 id -u kaggle >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin kaggle
-mkdir -p "$DATA_DIR" "$BROWSERS_DIR"
+mkdir -p "$DATA_DIR"
 if [[ -f "$APP_DIR/control/uv.lock" ]]; then
   uv sync --project "$APP_DIR/control" --frozen --no-dev || uv sync --project "$APP_DIR/control" --no-dev
 else
   uv sync --project "$APP_DIR/control" --no-dev
 fi
-PLAYWRIGHT_BROWSERS_PATH="$BROWSERS_DIR" \
-  uv run --project "$APP_DIR/control" playwright install --with-deps chromium
 chown -R kaggle:kaggle "$DATA_DIR"
-chmod -R a+rX "$BROWSERS_DIR" "$APP_DIR"
+chmod -R a+rX "$APP_DIR"
 
 echo "==> [6/6] تثبيت ngrok + خدمات systemd"
 if ! command -v ngrok >/dev/null 2>&1; then

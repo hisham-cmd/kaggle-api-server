@@ -486,6 +486,7 @@ MODEL_FALLBACKS = list(entry.get("fallbacks") or [])
 MODEL_ALIASES   = {}
 MODEL_VERSIONS  = {}
 MODEL_ENTRIES   = {}
+MODEL_GGUF_MIRRORS = {}
 for _mid, _e in models.items():
     _n = _pull_name(_e)
     if not _n:
@@ -493,6 +494,8 @@ for _mid, _e in models.items():
     MODEL_ENTRIES[_n] = _e
     MODEL_VERSIONS[_n] = int(_e.get("version", 1))
     MODEL_ALIASES[_n] = _e.get("alias") or _alias_for(_n)
+    if isinstance(_e.get("upstream_gguf"), dict) and _e["upstream_gguf"].get("backup_path"):
+        MODEL_GGUF_MIRRORS[_n] = _e["upstream_gguf"]
 # شبكة أمان: بقية موديلات السجل كبدائل إن فشل الأساس
 for _mid, _e in models.items():
     if _mid == active_id:
@@ -516,7 +519,7 @@ else:
 for _k, _v in dict(MODEL_ID=MODEL_ID, MODEL_VERSION=MODEL_VERSION,
                    MODEL_PULL_NAME=MODEL_PULL_NAME, MODEL_FALLBACKS=MODEL_FALLBACKS,
                    MODEL_ALIASES=MODEL_ALIASES, MODEL_VERSIONS=MODEL_VERSIONS,
-                   MODEL_ENTRIES=MODEL_ENTRIES,
+                   MODEL_ENTRIES=MODEL_ENTRIES, MODEL_GGUF_MIRRORS=MODEL_GGUF_MIRRORS,
                    ALIAS=ALIAS, AGENT_SYSTEM=AGENT_SYSTEM,
                    CTX_CANDIDATES=CTX_CANDIDATES).items():
     globals()[_k] = _v
@@ -911,6 +914,36 @@ def restore_from_hf(base, version):
         return False
 
 
+def restore_from_gguf_mirror(pull_name):
+    """استعادة الموديل من ملف GGUF الأصلي المحفوظ في مستودع HF إن فشل المزوّد الأصلي."""
+    mirrors = globals().get("MODEL_GGUF_MIRRORS") or {}
+    info = None
+    for k, v in mirrors.items():
+        if str(k).lower() == str(pull_name).lower():
+            info = v
+            break
+    if not info or not info.get("backup_path"):
+        return False
+    try:
+        from huggingface_hub import hf_hub_download
+        print(f"♻️ محاولة الاستعادة من ملف GGUF المحفوظ: {info['backup_path']}", flush=True)
+        path = hf_hub_download(repo_id=HF_DATASET_REPO, filename=info["backup_path"],
+                               repo_type="dataset", token=HF_TOKEN)
+        modelfile = os.path.join(WORKDIR, "restore_modelfile.txt")
+        with open(modelfile, "w", encoding="utf-8") as f:
+            f.write("FROM " + path + "\n")
+        r = subprocess.run(["ollama", "create", pull_name, "-f", modelfile],
+                           capture_output=True, text=True, timeout=3600)
+        if r.returncode != 0:
+            print("⚠️ فشل ollama create من GGUF: " + ((r.stderr or r.stdout or "")[:200]), flush=True)
+            return False
+        print(f"✅ تمت استعادة [{pull_name}] من ملف GGUF المحفوظ في HuggingFace.", flush=True)
+        return True
+    except Exception as e:
+        print(f"⚠️ تعذرت الاستعادة من GGUF المحفوظ: {type(e).__name__}: {str(e)[:200]}", flush=True)
+        return False
+
+
 # ----------------------------- 0) فحص المساحة -----------------------------
 free = disk_free_gb()
 print(f"💾 مساحة حرة قبل التحميل: {free:.1f} GB")
@@ -934,7 +967,7 @@ for cand in BASE_CANDIDATES:
 
 if not base:
     for cand in BASE_CANDIDATES:
-        if restore_from_hf(cand, _version_for(cand)):
+        if restore_from_hf(cand, _version_for(cand)) or restore_from_gguf_mirror(cand):
             base = resolve_local_name(cand)
             base_cand = cand
             if base:

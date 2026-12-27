@@ -35,8 +35,18 @@ models/<owner>/<model>/<tag>/v<n>/
 ```
 
 أمثلة:
-- `models/fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/Q4/v2/`
+- `models/fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/Q4/v2/` (نسخة Ollama الكاملة — يرفعها الـ Notebook)
+- `models/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/GGUF/Q4_K_M/` (نسخة GGUF الأصلية الكاملة — محفوظة الآن)
 - `models/byczech/glm-4.7-flash-uncensored-16G-AU-IQ3_M/30b/v1/`
+
+## ✅ المخزّن فعلياً الآن (ملفات حقيقية)
+
+- `models/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/GGUF/Q4_K_M/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf`
+  — الحجم `21,166,758,016` بايت، SHA256 `bbef58c37ce88820be9d98b6437f1cf4bac890c947bd55fc7b68e22098574231` (مطابق للمصدر).
+- `.../mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf` — مشروع الرؤية، الحجم `899,283,072` بايت.
+- `.../metadata.json` + `MODEL_CARD.md`.
+- نسخة Ollama الحرفية (blobs + manifest) تُرفع تلقائياً إلى `models/fredrezones55/.../Q4/v2/` من أول جلسة تعمل بالكود الجديد.
+- عند فشل السحب من المزوّد يستعيد الـ Notebook من نسخة Ollama أو من ملف GGUF المحفوظ تلقائياً.
 
 ## 🛡️ التخزين الحقيقي والاستعادة
 

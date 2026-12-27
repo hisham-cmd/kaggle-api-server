@@ -16,6 +16,21 @@
         "name": "fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4"
       },
       "backup_folder": "models/fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/Q4",
+      "upstream_gguf": {
+        "repo": "HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive",
+        "file": "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+        "quant": "Q4_K_M",
+        "size_bytes": 21166758016,
+        "sha256": "bbef58c37ce88820be9d98b6437f1cf4bac890c947bd55fc7b68e22098574231",
+        "vision_projector": {
+          "file": "mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf",
+          "size_bytes": 899283072,
+          "sha256": "c8e702344a81f8c226a914aa980ed6e1f604bce9374f1fed8e65c896908af414"
+        },
+        "backup_path": "models/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/GGUF/Q4_K_M/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+        "metadata_path": "models/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/GGUF/Q4_K_M/metadata.json",
+        "backup_complete": true
+      },
       "fallbacks": [
         "byczech/glm-4.7-flash-uncensored-16G-AU-IQ3_M:30b"
       ],

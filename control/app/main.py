@@ -177,10 +177,13 @@ async def stop_account_sessions(account: Account, wait_seconds: float = 60.0) ->
     still_connected = hub is not None and account.key in hub.sessions
     if status not in ACTIVE_KAGGLE_STATUSES and not still_connected:
         return True, "تم إيقاف الجلسة وإنهاء تشغيل الـ Notebook"
-    label = STATUS_LABEL_AR.get(status, status or "نشطة")
+    if still_connected:
+        detail = "الوكيل ما زال متصلاً"
+    else:
+        detail = f"الجلسة ما زالت «{STATUS_LABEL_AR.get(status, status or 'نشطة')}»"
     return False, (
-        f"أُرسل أمر الإيقاف لكن الجلسة ما زالت «{label}» — قد تكون نسخة قديمة من الدفتر "
-        "لا تدعم الإيقاف؛ أوقفها من صفحة Kaggle"
+        f"أُرسل أمر الإيقاف لكن {detail} — قد تكون نسخة قديمة من الدفتر لا تدعم الإيقاف؛ "
+        "أوقف الجلسة من صفحة Kaggle (Active Events ← زر Stop)"
     )
 
 

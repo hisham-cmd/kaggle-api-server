@@ -304,6 +304,7 @@
 
       <div class="acc-actions">
         <button class="btn btn-success btn-sm" data-act="run_all" data-key="${key}" ${a.slug ? '' : 'disabled'} title="تشغيل الكل عبر API">▶ تشغيل الكل</button>
+        <button class="btn btn-danger btn-sm" data-act="stop" data-key="${key}" title="إيقاف جلسة الـ Notebook">■ إيقاف</button>
         ${a.is_preferred ? '' : `<button class="btn btn-ghost btn-sm" data-act="prefer" data-key="${key}">تفضيل الحساب</button>`}
       </div>
     </article>`;
@@ -363,6 +364,17 @@
         toast(res.message || (res.ok ? 'تم' : 'فشل'), res.ok ? 'ok' : 'err');
       } catch (err) {
         toast(err.message || 'فشل التشغيل', 'err');
+      }
+      await loadState();
+      return;
+    }
+    if (actName === 'stop') {
+      toast('جاري إيقاف جلسة الـ notebook…', 'info');
+      try {
+        const res = await api(`/api/accounts/${encodeURIComponent(key)}/stop`, { method: 'POST' });
+        toast(res.message || (res.ok ? 'تم الإيقاف' : 'تعذر الإيقاف'), res.ok ? 'ok' : 'err');
+      } catch (err) {
+        toast(err.message || 'فشل الإيقاف', 'err');
       }
       await loadState();
       return;

@@ -838,6 +838,19 @@ _PROXY_URL = f"http://127.0.0.1:{globals().get('_PROXY_PORT_', 8100)}"
 _PROXY_KEY = globals().get("_API_KEY_", globals().get("API_KEY", ""))
 _MODEL_NAME = globals().get("MODEL_NAME", "uncensored:32k")
 _MODEL_CTX = globals().get("MODEL_NUM_CTX")
+_KAGGLE_CONTAINER = ""
+try:
+    import os as _os_agent
+    _KAGGLE_CONTAINER = _os_agent.environ.get("KAGGLE_CONTAINER_NAME", "")
+except Exception:
+    pass
+_KAGGLE_SESSION_ID = None
+try:
+    _kc_parts = _KAGGLE_CONTAINER.split("-")
+    if len(_kc_parts) >= 3 and _kc_parts[-2].isdigit():
+        _KAGGLE_SESSION_ID = int(_kc_parts[-2])
+except Exception:
+    _KAGGLE_SESSION_ID = None
 try:
     import torch as _torch
     _GPU_NAME = ", ".join(_torch.cuda.get_device_name(i) for i in range(_torch.cuda.device_count())) if _torch.cuda.is_available() else ""
@@ -916,7 +929,8 @@ async def _agent_run():
                 async with aiohttp.ClientSession() as session:
                     ready = await _agent_wait_ready(session)
                     await send({"type": "hello", "model": _MODEL_NAME, "num_ctx": _MODEL_CTX,
-                                "ready": ready, "gpu": _GPU_NAME, "ts": time.time()})
+                                "ready": ready, "gpu": _GPU_NAME, "session_id": _KAGGLE_SESSION_ID,
+                                "ts": time.time()})
                     _AGENT_STATE.update(connected=True, ready=ready, last_hello=time.time(),
                                         last_error=None)
                     print(f"✅ وكيل VPS متصل بخادم التحكم ({base}) | جاهز: {ready} | النموذج: {_MODEL_NAME}", flush=True)
@@ -928,7 +942,8 @@ async def _agent_run():
                             ready = await _agent_wait_ready(session)
                             _AGENT_STATE["ready"] = ready
                             await send({"type": "heartbeat", "ready": ready, "model": _MODEL_NAME,
-                                        "num_ctx": _MODEL_CTX, "ts": time.time()})
+                                        "num_ctx": _MODEL_CTX, "session_id": _KAGGLE_SESSION_ID,
+                                        "ts": time.time()})
 
                     async def handle_request(msg):
                         rid = msg.get("id")
@@ -976,12 +991,23 @@ async def _agent_run():
                                 task.add_done_callback(tasks.discard)
                             elif typ == "ping":
                                 await send({"type": "pong", "id": msg.get("id")})
+                            elif typ == "stop":
+                                _AGENT_STATE["stop"] = True
+                                globals()["_STOP_REQUESTED"] = True
+                                print("🛑 تلقّى الوكيل أمر إيقاف من لوحة التحكم — إنهاء الجلسة...", flush=True)
+                                try:
+                                    await send({"type": "stopping", "ts": time.time()})
+                                except Exception:
+                                    pass
+                                break
                     finally:
                         hb.cancel()
                         for task in list(tasks):
                             task.cancel()
             _AGENT_STATE["connected"] = False
             _AGENT_STATE["ready"] = False
+            if _AGENT_STATE.get("stop"):
+                break
             print("⚠️ وكيل VPS: أُغلقت جلسة WebSocket — إعادة الاتصال...", flush=True)
             await asyncio.sleep(2)
             backoff = 2
@@ -1091,7 +1117,12 @@ print(f"🔗 الرابط الثابت (يديره VPS): {_PUBLIC_URL}/v1")
 print("=" * 60)
 
 _heartbeat_n = 0
-while True:
+
+def _stop_now():
+    return bool(globals().get("_STOP_REQUESTED")) or bool((globals().get("_AGENT_STATE") or {}).get("stop"))
+
+
+while not _stop_now():
     _heartbeat_n += 1
     _now = datetime.datetime.now().strftime("%H:%M:%S")
     _ram = psutil.virtual_memory().percent
@@ -1122,7 +1153,17 @@ while True:
     _ready = "جاهز" if _state.get("ready") else "غير جاهز"
 
     print(f"[{_now}] 💓 نبضة #{_heartbeat_n} | RAM: {_ram}% | Ollama: {_ollama_ok} | البروكسي: {_proxy_ok} | وكيل VPS: {_ws_state} ({_ready}) | طلبات: {_state.get('requests', 0)}", flush=True)
-    time.sleep(60)
+    _slept = 0
+    while _slept < 60 and not _stop_now():
+        time.sleep(5)
+        _slept += 5
+
+print("🛑 استُلم أمر الإيقاف من لوحة التحكم — إيقاف Ollama وإنهاء تشغيل الـ Notebook.", flush=True)
+try:
+    import subprocess as _sp_stop
+    _sp_stop.run("pkill -f 'ollama serve' || true", shell=True)
+except Exception:
+    pass
 '''
 
 

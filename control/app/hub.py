@@ -35,6 +35,7 @@ class AgentSession:
         self.model = ""
         self.num_ctx: int | None = None
         self.gpu = ""
+        self.session_id: int | None = None
         self.total_requests = 0
         self.inflight = 0
         self.pending: dict[str, asyncio.Queue] = {}
@@ -61,6 +62,7 @@ class AgentSession:
             "model": self.model,
             "num_ctx": self.num_ctx,
             "gpu": self.gpu,
+            "session_id": self.session_id,
             "since": self.connected_at,
             "last_seen": self.last_seen,
             "inflight": self.inflight,
@@ -80,6 +82,7 @@ class AgentHub:
         self.total_requests = 0
         self.total_failovers = 0
         self._watchdog: asyncio.Task | None = None
+        self.pending_stop: set[str] = set()
 
     # ------------------------------------------------------------------ events
     def event(self, message: str, level: str = "info") -> None:
@@ -112,6 +115,23 @@ class AgentHub:
         self.event(f"وكيل [{acc.username}] اتصل بخادم التحكم", "success")
         return session
 
+    async def request_stop(self, key: str) -> bool:
+        """يرسل أمر إيقاف للوكيل المتصل؛ وإن لم يكن متصلاً يسجّل طلباً يُنفَّذ عند اتصاله."""
+        session = self.sessions.get(key)
+        if session is None or session.closed:
+            self.pending_stop.add(key)
+            return False
+        try:
+            await session.send({"type": "stop"})
+            self.pending_stop.discard(key)
+            return True
+        except Exception:
+            self.pending_stop.add(key)
+            return False
+
+    def clear_pending_stop(self, key: str) -> None:
+        self.pending_stop.discard(key)
+
     async def run_session(self, session: AgentSession) -> None:
         ws = session.ws
         try:
@@ -139,13 +159,30 @@ class AgentHub:
             session.model = str(msg.get("model") or "")
             session.num_ctx = msg.get("num_ctx")
             session.gpu = str(msg.get("gpu") or "")
+            if msg.get("session_id") is not None:
+                try:
+                    session.session_id = int(msg.get("session_id"))
+                except Exception:
+                    pass
             session.ready = bool(msg.get("ready", True))
             self.event(
                 f"وكيل [{self.username(session.account_key)}] جاهز — النموذج {session.model or '—'}",
                 "success" if session.ready else "warn",
             )
+            if session.account_key in self.pending_stop:
+                self.pending_stop.discard(session.account_key)
+                try:
+                    await session.send({"type": "stop"})
+                    self.event(f"أُرسل أمر إيقاف مؤجل إلى وكيل [{self.username(session.account_key)}]", "info")
+                except Exception:
+                    pass
         elif typ == "heartbeat":
             prev_ready = session.ready
+            if msg.get("session_id") is not None:
+                try:
+                    session.session_id = int(msg.get("session_id"))
+                except Exception:
+                    pass
             if msg.get("model"):
                 session.model = str(msg.get("model") or "")
             if msg.get("num_ctx") is not None:
@@ -384,7 +421,8 @@ class AgentHub:
             else:
                 out[acc.key] = {
                     "connected": False, "ready": False, "model": "", "num_ctx": None,
-                    "gpu": "", "since": None, "last_seen": None, "inflight": 0, "requests": 0,
+                    "gpu": "", "session_id": None, "since": None, "last_seen": None,
+                    "inflight": 0, "requests": 0,
                 }
         return out
 

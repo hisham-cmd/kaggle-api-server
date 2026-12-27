@@ -32,6 +32,8 @@ UA = (
     "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 )
 EXECUTIONS = ("QUICK_SAVE", "SAVE_AND_RUN_ALL")
+STATUS_URL = "https://www.kaggle.com/api/v1/kernels/status"
+ACTIVE_STATUSES = {"queued", "running", "cancelrequested"}
 
 
 def load_env() -> dict[str, str]:
@@ -158,6 +160,14 @@ def sync_account(env: dict[str, str], index: int, execution: str) -> bool:
         "Content-Type": "application/json",
     }
     with httpx.Client(timeout=90.0, follow_redirects=True) as client:
+        if execution == "SAVE_AND_RUN_ALL":
+            st = client.get(STATUS_URL, params={"userName": username, "kernelSlug": slug}, headers=headers)
+            current = ""
+            if st.status_code == 200:
+                current = str((st.json() or {}).get("status") or "").lower()
+            if current in ACTIVE_STATUSES:
+                print(f"[acc{index}] {username}/{slug}: توجد جلسة سابقة ({current}) — لن يُنشأ تشغيل جديد. أوقفها أولاً.")
+                return False
         md = remote_metadata(client, username, token, slug, fallback_title)
         payload = {
             "slug": f"{username}/{slug}",

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import time
@@ -112,6 +113,75 @@ NOTEBOOK_UA = (
 
 KAGGLE_PULL_URL = "https://www.kaggle.com/api/v1/kernels/pull"
 KAGGLE_SAVE_URL = "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel"
+KAGGLE_STATUS_URL = "https://www.kaggle.com/api/v1/kernels/status"
+ACTIVE_KAGGLE_STATUSES = {"queued", "running", "cancelrequested"}
+STATUS_LABEL_AR = {
+    "queued": "في الانتظار",
+    "running": "قيد التشغيل",
+    "cancelrequested": "إلغاء قيد التنفيذ",
+}
+_ACCOUNT_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _account_lock(key: str) -> asyncio.Lock:
+    lock = _ACCOUNT_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ACCOUNT_LOCKS[key] = lock
+    return lock
+
+
+async def fetch_kaggle_status(account: Account) -> str:
+    """قراءة حالة آخر تشغيل للـ Notebook من Kaggle API (queued/running/complete/error...)."""
+    if not account.token or not account.slug:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            r = await client.get(
+                KAGGLE_STATUS_URL,
+                params={"userName": account.username, "kernelSlug": account.slug},
+                headers={
+                    "Authorization": f"Bearer {account.token}",
+                    "User-Agent": NOTEBOOK_UA,
+                    "Accept": "application/json",
+                },
+            )
+            if r.status_code == 200:
+                return str((r.json() or {}).get("status") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+async def stop_account_sessions(account: Account, wait_seconds: float = 60.0) -> tuple[bool, str]:
+    """إيقاف جلسة الحساب: أمر stop للوكيل (ينهي حلقة البقاء) ثم انتظار خروج الجلسة من Kaggle."""
+    status0 = await fetch_kaggle_status(account)
+    agent = hub.sessions.get(account.key) if hub is not None else None
+    if status0 not in ACTIVE_KAGGLE_STATUSES and agent is None:
+        hub.clear_pending_stop(account.key) if hub is not None else None
+        return False, "لا توجد جلسة نشطة لهذا الحساب"
+    sent = await hub.request_stop(account.key) if hub is not None else False
+    if not sent:
+        return True, (
+            "لا يوجد وكيل متصل الآن (الجلسة في الانتظار أو قيد الإقلاع) — سُجّل طلب الإيقاف "
+            "وسيتم إنهاء الجلسة تلقائياً فور اتصالها بخادم التحكم"
+        )
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        await asyncio.sleep(2.0)
+        status = await fetch_kaggle_status(account)
+        still_connected = hub is not None and account.key in hub.sessions
+        if status not in ACTIVE_KAGGLE_STATUSES and not still_connected:
+            break
+    status = await fetch_kaggle_status(account)
+    still_connected = hub is not None and account.key in hub.sessions
+    if status not in ACTIVE_KAGGLE_STATUSES and not still_connected:
+        return True, "تم إيقاف الجلسة وإنهاء تشغيل الـ Notebook"
+    label = STATUS_LABEL_AR.get(status, status or "نشطة")
+    return False, (
+        f"أُرسل أمر الإيقاف لكن الجلسة ما زالت «{label}» — قد تكون نسخة قديمة من الدفتر "
+        "لا تدعم الإيقاف؛ أوقفها من صفحة Kaggle"
+    )
 
 
 def _kaggle_error(resp: httpx.Response) -> str:
@@ -146,11 +216,31 @@ def _notebook_text(source: str) -> str:
 
 
 async def run_all_via_api(account: Account) -> tuple[bool, str]:
+    lock = _account_lock(account.key)
+    async with lock:
+        return await _run_all_locked(account)
+
+
+async def _run_all_locked(account: Account) -> tuple[bool, str]:
     """تشغيل الـ Notebook كاملاً (Save & Run All) عبر Kaggle API — دون أي متصفح.
 
     نقرأ نسخة الـ notebook الحالية من Kaggle ثم نعيد حفظها وتشغيلها بنوع
     SAVE_AND_RUN_ALL؛ لأن CreateKernelSession ينشئ جلسة تفاعلية فقط ولا ينفّذ الخلايا.
     """
+    current_status = await fetch_kaggle_status(account)
+    agent_live = hub is not None and account.key in hub.sessions
+    if current_status in ACTIVE_KAGGLE_STATUSES or agent_live:
+        if not agent_live:
+            label = STATUS_LABEL_AR.get(current_status, current_status or "نشطة")
+            return False, (
+                f"توجد جلسة سابقة «{label}» لهذا الحساب — لن يُنشأ تشغيل جديد قبل انتهائها. "
+                "طابور Kaggle لا يمكن إلغاؤه عبر API؛ استخدم زر الإيقاف عند بدء الجلسة أو أوقفها من Kaggle"
+            )
+        stopped_ok, stop_msg = await stop_account_sessions(account, wait_seconds=60.0)
+        if not stopped_ok:
+            return False, stop_msg
+    if hub is not None:
+        hub.clear_pending_stop(account.key)
     if not account.token:
         return False, "لا يوجد token للمفتاح — لا يمكن تشغيل الـ notebook عبر API"
     if not account.slug:
@@ -281,6 +371,7 @@ async def api_state():
                 "agent": agents.get(acc.key, {}),
                 "is_active": bool(active and active["account_key"] == acc.key),
                 "is_preferred": hub.preferred == acc.key,
+                "stop_pending": bool(hub is not None and acc.key in hub.pending_stop),
             }
         )
     return {
@@ -329,6 +420,21 @@ async def api_run_all(key: str):
     ok, message = await run_all_via_api(acc)
     if hub is not None:
         hub.event(f"Run All [{acc.username}]: {message}", "success" if ok else "warn")
+    return {"ok": bool(ok), "message": message}
+
+
+@app.post("/api/accounts/{key}/stop", dependencies=[Depends(require_dashboard)])
+async def api_stop(key: str):
+    acc = _require_account(key)
+    async with _account_lock(acc.key):
+        ok, message = await stop_account_sessions(acc)
+    if hub is not None:
+        hub.event(f"إيقاف [{acc.username}]: {message}", "success" if ok else "warn")
+    if monitor is not None:
+        try:
+            await monitor.poll_once()
+        except Exception:
+            pass
     return {"ok": bool(ok), "message": message}
 
 

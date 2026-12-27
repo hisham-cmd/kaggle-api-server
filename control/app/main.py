@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI):
         pref = "auto"
     hub.preferred = pref
 
-    monitor = KaggleMonitor(settings.accounts, settings.kaggle_poll_seconds)
+    monitor = KaggleMonitor(settings.accounts, settings.kaggle_poll_seconds, data_dir=settings.data_dir)
     app.state.hub = hub
     app.state.monitor = monitor
 

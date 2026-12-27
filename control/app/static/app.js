@@ -13,6 +13,7 @@
     fetching: false,
     sig: {},
     accountsShown: false,
+    clockSkew: 0,
   };
 
   const KG_LABEL = {
@@ -57,6 +58,17 @@
     if (ms == null) return '—';
     return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
   }
+  function fmtDur(sec) {
+    if (sec == null || isNaN(sec)) return '—';
+    sec = Math.max(0, Math.round(Number(sec)));
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d > 0) return `${d}ي ${h}س`;
+    if (h > 0) return `${h}س ${String(m).padStart(2, '0')}د`;
+    if (m > 0) return `${m}د ${String(s).padStart(2, '0')}ث`;
+    return `${s}ث`;
+  }
+  function serverNow() { return Date.now() / 1000 - S.clockSkew; }
   async function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text);
@@ -163,6 +175,7 @@
     S.fetching = true;
     try {
       S.data = await api('/api/state');
+      if (S.data && S.data.now) S.clockSkew = Date.now() / 1000 - Number(S.data.now);
       setOnline(true);
       render();
     } catch (e) {
@@ -261,6 +274,44 @@
       || (kgStatus === 'error' ? 'آخر تشغيل للـ Notebook على Kaggle انتهى بخطأ بدون تفاصيل إضافية. افتح الـ Notebook على Kaggle لمراجعة السجل.' : '');
     const kgErr = kgErrText ? `<div class="error-box">${esc(kgErrText)}</div>` : '';
 
+    const nowS = serverNow();
+    let timingHtml = '';
+    if (kgStatus === 'queued' && kg.queue_since) {
+      const elapsed = Math.max(0, nowS - Number(kg.queue_since));
+      const est = Number(kg.queue_est_wait_seconds || 0);
+      const remain = Math.max(0, est - elapsed);
+      const sampleTxt = kg.queue_samples ? `بناءً على ${fmtNum(kg.queue_samples)} جلسة سابقة` : 'تقدير أولي';
+      timingHtml = `<span class="tile-sub timing-line">⏳ في الانتظار منذ <bdi dir="ltr">${esc(fmtDur(elapsed))}</bdi> — متبقٍ تقديرياً <bdi dir="ltr"><b>~${esc(fmtDur(remain))}</b></bdi>${remain <= 0 ? '<br><span class="timing-note">تجاوز متوسط الانتظار — قد يبدأ في أي لحظة</span>' : ''}<br><span class="timing-note">${esc(sampleTxt)} · المتوسط ${esc(fmtDur(est))}</span></span>`;
+    } else if (kgStatus === 'running' && kg.run_since) {
+      const elapsed = Math.max(0, nowS - Number(kg.run_since));
+      const limit = Number(kg.session_limit_seconds || 43200);
+      const remain = Math.max(0, limit - elapsed);
+      timingHtml = `<span class="tile-sub timing-line">⚙️ يعمل منذ <bdi dir="ltr">${esc(fmtDur(elapsed))}</bdi> — متبقٍ من حد الجلسة (12س) <bdi dir="ltr"><b>${esc(fmtDur(remain))}</b></bdi></span>`;
+    }
+
+    let quotaTile = '';
+    if (kg.gpu_total_seconds != null) {
+      const qTotal = Number(kg.gpu_total_seconds);
+      const qUsed = Number(kg.gpu_used_seconds || 0);
+      const qRes = Number(kg.gpu_reserved_seconds || 0);
+      const qRemain = Math.max(0, qTotal - qUsed - qRes);
+      const qPct = qTotal > 0 ? Math.min(100, Math.max(0, ((qUsed + qRes) / qTotal) * 100)) : 0;
+      quotaTile = `
+        <div class="status-tile" title="حصة GPU المجانية الأسبوعية من Kaggle">
+          <span class="tile-label">حصة Kaggle المجانية (GPU)</span>
+          <div class="tile-value"><span class="quota-main">متبقٍ <b>${esc(fmtDur(qRemain))}</b></span></div>
+          <div class="quota-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${qPct.toFixed(0)}"><span style="width:${qPct.toFixed(1)}%"></span></div>
+          <span class="tile-sub">مستخدم <bdi dir="ltr">${esc(fmtDur(qUsed))}</bdi> من <bdi dir="ltr">${esc(fmtDur(qTotal))}</bdi>${qRes > 0 ? ` • محجوز <bdi dir="ltr">${esc(fmtDur(qRes))}</bdi>` : ''}${kg.quota_refresh_time ? `<br>تتجدد الحصة: <bdi dir="ltr">${esc(fmtIso(kg.quota_refresh_time))}</bdi>` : ''}</span>
+        </div>`;
+    } else {
+      quotaTile = `
+        <div class="status-tile" title="حصة GPU المجانية الأسبوعية من Kaggle">
+          <span class="tile-label">حصة Kaggle المجانية (GPU)</span>
+          <div class="tile-value"><span class="badge status-unknown">غير متاحة</span></div>
+          <span class="tile-sub">${esc(kg.quota_error || 'لم تُقرأ الحصة من Kaggle بعد')}</span>
+        </div>`;
+    }
+
     return `
     <article class="account-card ${a.is_active ? 'is-active' : ''}" data-key="${key}">
       <header class="acc-head">
@@ -282,6 +333,7 @@
           <span class="tile-label">حالة Kaggle (API)</span>
           <div class="tile-value"><span class="badge ${kgTone}">${esc(kgLabel)}</span></div>
           <span class="tile-sub">${kgWhen}</span>
+          ${timingHtml}
         </div>
         <div class="status-tile">
           <span class="tile-label">وكيل الـ Notebook</span>
@@ -290,6 +342,7 @@
             ? `${esc(ag.model || '—')}${ag.num_ctx ? ` • سياق ${esc(fmtNum(ag.num_ctx))}` : ''}`
             : (ag.model ? `آخر نموذج: ${esc(ag.model)}` : 'شغّل الخلايا حتى خلية وكيل VPS')}</span>
         </div>
+        ${quotaTile}
       </div>
 
       <div class="acc-body">

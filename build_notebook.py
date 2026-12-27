@@ -24,7 +24,7 @@ MD0 = r'''# 🚀 وكيل LLM احترافي على Kaggle — رابط ثابت
 - ✅ استدعاء الأدوات (tool_calls) — مختبر تلقائياً قبل الإعلان عن الجاهزية.
 - ✅ سياق طويل مع هبوط تلقائي حسب VRAM.
 - ✅ بروكسي مصادقة Bearer أمام Ollama (حماية كاملة من الاستخدام المجهول).
-- 🗂️ **سجل موديلات على HuggingFace Dataset** + إدارة إصدارات (يبقي القديم وينزّل الجديد).
+- 🗂️ **نسخ احتياطي حقيقي للموديل على HuggingFace Dataset**: تُرفع ملفات الموديل الفعلية (blobs + manifest) كاملة لكل إصدار تحت مجلد باسم الموديل الحقيقي، ويمكن استعادتها حتى لو حُذف الموديل من المزوّد.
 
 ---
 
@@ -34,9 +34,10 @@ MD0 = r'''# 🚀 وكيل LLM احترافي على Kaggle — رابط ثابت
 
 - **التحميل من الـ dataset:** يقرأ السجل الذي يحدّد الموديل النشط ومصدر تنزيله وإعداداته
   (`source.name`, `ctx_candidates`, `system`, `alias`).
-- **الإصدارات:** لكل موديل حقل `version`. عند توفّر إصدار أحدث يُحفظ الإصدار القديم في
-  مجلد مرقّم داخل الـ dataset: `models/<id>/v<n>/entry.json` — فلا يُحذف أي إصدار سابق،
-  ثم يُهيَّأ الإصدار الجديد للتنزيل.
+- **الإصدارات:** لكل موديل حقل `version`. لكل إصدار مجلد واضح باسم الموديل الحقيقي:
+  `models/<owner>/<model>/<tag>/v<n>/` يحتوي `manifest.json` و`blobs/` (ملفات الموديل الفعلية)
+  و`metadata.json` و`RESTORE.txt` — فلا يُحذف أي إصدار سابق، ويُستعاد الموديل من النسخة
+  تلقائياً إذا فشل السحب من المزوّد الأصلي.
 - **التهيئة التلقائية:** إذا كان الـ dataset فارغاً يُنشأ سجل افتراضي من إعدادات هذا الدفتر
   ويُرفع تلقائياً.
 
@@ -267,11 +268,12 @@ if not HF_TOKEN:
 HF_DATASET_REPO = "hisham-cmd/kaggle-uncensored-models"
 STATE_PATH      = (globals().get("WORKDIR") or "/kaggle/working") + "/hf_model_state.json"
 
-# موديل الدفتر الأصلي (هو الموديل النشط دائماً)
-DEFAULT_MODEL_ID   = "qwen3-uncensored"
-DEFAULT_MODEL_NAME = "fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4"
-DEFAULT_FALLBACKS  = ["abliterant/qwen3.5-rana:9b"]
-DEFAULT_CTX        = [65536, 32768]
+# الموديل المختار (الافتراضي) + البديل — بأسمائهما الحقيقية الكاملة
+DEFAULT_MODEL_ID   = "fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4"
+DEFAULT_MODEL_NAME = DEFAULT_MODEL_ID
+DEFAULT_FALLBACKS  = ["byczech/glm-4.7-flash-uncensored-16G-AU-IQ3_M:30b"]
+DEFAULT_ALIAS      = "kaggle-agent/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4"
+DEFAULT_CTX        = [131072, 65536, 32768]
 
 AGENT_SYSTEM = (
     "You are an autonomous software-engineering agent running behind an "
@@ -288,6 +290,43 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _parse_model_ref(name):
+    """'owner/model:tag' -> (owner, model, tag) — نفس التقسيم يُستخدم في مسار المجلد الواضح."""
+    raw = str(name or "").strip()
+    if raw.startswith("hf.co/"):
+        raw = raw[len("hf.co/"):]
+    raw = raw.split("@")[0]
+    if ":" in raw.rsplit("/", 1)[-1]:
+        ref, tag = raw.rsplit(":", 1)
+    else:
+        ref, tag = raw, "latest"
+    parts = [p for p in ref.split("/") if p]
+    if len(parts) == 1:
+        owner, model = "library", parts[0]
+    elif len(parts) == 2:
+        owner, model = parts
+    else:
+        owner, model = parts[0], "/".join(parts[1:])
+    return owner, model, tag
+
+
+def _safe_seg(s):
+    import re as _re
+    return _re.sub(r"[^A-Za-z0-9._-]+", "_", str(s)).strip("._") or "_"
+
+
+def _model_folder(name):
+    """مجلد واضح يصف الموديل الحقيقي: models/<owner>/<model>/<tag> — بلا اختصارات مضللة."""
+    owner, model, tag = _parse_model_ref(name)
+    return f"models/{_safe_seg(owner)}/{_safe_seg(model)}/{_safe_seg(tag)}"
+
+
+def _alias_for(name):
+    """اسم خدمة واضح يظهر للاختيار في OpenCode Desktop: kaggle-agent/<model>:<tag>."""
+    _, model, tag = _parse_model_ref(name)
+    return f"kaggle-agent/{model}:{tag}"
+
+
 def _ensure_hf():
     try:
         import huggingface_hub  # noqa: F401
@@ -299,15 +338,16 @@ def _ensure_hf():
 
 
 def _default_model_entry():
-    """إدخال موديل الدفتر الأصلي (يُدمج في السجل إن لم يكن موجوداً)."""
+    """إدخال الموديل المختار (يُدمج في السجل إن لم يكن موجوداً)."""
     return {
         "id": DEFAULT_MODEL_ID,
-        "display_name": "Qwen3 Uncensored (الدفتر الأصلي)",
+        "display_name": "Qwen3.6 35B-A3B Uncensored HauhauCS Aggressive (Q4)",
         "version": 1,
         "updated": _now(),
         "source": {"kind": "ollama", "name": DEFAULT_MODEL_NAME},
+        "backup_folder": _model_folder(DEFAULT_MODEL_NAME),
         "fallbacks": DEFAULT_FALLBACKS,
-        "alias": "uncensored:32k",
+        "alias": DEFAULT_ALIAS,
         "ctx_candidates": DEFAULT_CTX,
         "system": AGENT_SYSTEM,
     }
@@ -315,7 +355,7 @@ def _default_model_entry():
 
 def _default_registry():
     """سجل افتراضي يُستخدم فقط عندما يكون الـ dataset فارغاً."""
-    return {"schema": 1, "updated": _now(), "active": DEFAULT_MODEL_ID,
+    return {"schema": 2, "updated": _now(), "active": DEFAULT_MODEL_ID,
             "models": {DEFAULT_MODEL_ID: _default_model_entry()}}
 
 
@@ -389,12 +429,12 @@ if not registry or "models" not in registry:
 
 models = registry["models"]
 
-# دمج موديل الدفتر الأصلي إن لم يكن موجوداً في السجل
+# دمج الموديل المختار إن لم يكن موجوداً في السجل
 merged = False
 if DEFAULT_MODEL_ID not in models:
     models[DEFAULT_MODEL_ID] = _default_model_entry()
     merged = True
-    print(f"➕ أُضيف موديل الدفتر الأصلي [{DEFAULT_MODEL_ID}] إلى السجل.")
+    print(f"➕ أُضيف الموديل المختار [{DEFAULT_MODEL_ID}] إلى السجل.")
 
 if registry.get("active") not in models:
     registry["active"] = DEFAULT_MODEL_ID if DEFAULT_MODEL_ID in models else sorted(models)[0]
@@ -409,7 +449,7 @@ prev = state.get(active_id) or {}
 prev_version = int(prev.get("version", 0))
 if prev_version and version > prev_version:
     print(f"🆕 إصدار أحدث متوفّر لـ [{active_id}]: v{prev_version} → v{version}")
-    print(f"   ♻️ القديم (v{prev_version}) محفوظ في الـ dataset تحت models/{active_id}/v{prev_version}/")
+    print("   ♻️ القديم محفوظ — لكل إصدار مجلد نسخته الكاملة في الـ dataset.")
     print("   📥 سيتم تنزيل الإصدار الجديد الآن.")
 elif prev_version == version:
     print(f"✅ الإصدار محدّث بالفعل: [{active_id}] v{version} — لا حاجة لتنزيل جديد.")
@@ -417,10 +457,12 @@ else:
     print(f"📥 أول تشغيل لهذا الموديل: [{active_id}] v{version}")
 
 # ------------------------- 4) أرشفة هذه النسخة (تبقى للأبد) -------------------------
-arch_path = f"models/{active_id}/v{version}/entry.json"
+arch_folder = _model_folder(_pull_name(entry))
+arch_path = f"{arch_folder}/v{version}/entry.json"
 _upload(api, json.dumps(entry, ensure_ascii=False, indent=2).encode("utf-8"),
         arch_path, f"archive {active_id} v{version}")
-print(f"📦 تم حفظ نسخة الإصدار الحالي: {arch_path}")
+print(f"📦 مجلد نسخة الإصدار الحالي: {arch_path}")
+print(f"🛡️ النسخة الحقيقية (ملفات الموديل كاملة) تُرفع إلى: {arch_folder}/v{version}/")
 
 # ------------------------- 5) تحديث السجل العلوي + الحالة -------------------------
 if bootstrapped or merged:
@@ -435,6 +477,16 @@ MODEL_ID        = active_id
 MODEL_VERSION   = version
 MODEL_PULL_NAME = _pull_name(entry)
 MODEL_FALLBACKS = list(entry.get("fallbacks") or [])
+MODEL_ALIASES   = {}
+MODEL_VERSIONS  = {}
+MODEL_ENTRIES   = {}
+for _mid, _e in models.items():
+    _n = _pull_name(_e)
+    if not _n:
+        continue
+    MODEL_ENTRIES[_n] = _e
+    MODEL_VERSIONS[_n] = int(_e.get("version", 1))
+    MODEL_ALIASES[_n] = _e.get("alias") or _alias_for(_n)
 # شبكة أمان: بقية موديلات السجل كبدائل إن فشل الأساس
 for _mid, _e in models.items():
     if _mid == active_id:
@@ -442,7 +494,11 @@ for _mid, _e in models.items():
     _n = _pull_name(_e)
     if _n and _n not in MODEL_FALLBACKS:
         MODEL_FALLBACKS.append(_n)
-ALIAS           = entry.get("alias") or "uncensored:32k"
+for _fb in list(MODEL_FALLBACKS):
+    if _fb and _fb not in MODEL_ALIASES:
+        MODEL_ALIASES[_fb] = _alias_for(_fb)
+        MODEL_VERSIONS.setdefault(_fb, 1)
+ALIAS           = MODEL_ALIASES.get(MODEL_PULL_NAME) or _alias_for(MODEL_PULL_NAME)
 AGENT_SYSTEM    = entry.get("system") or AGENT_SYSTEM
 if entry.get("ctx_candidates"):
     CTX_CANDIDATES = list(entry["ctx_candidates"])
@@ -453,6 +509,8 @@ else:
 
 for _k, _v in dict(MODEL_ID=MODEL_ID, MODEL_VERSION=MODEL_VERSION,
                    MODEL_PULL_NAME=MODEL_PULL_NAME, MODEL_FALLBACKS=MODEL_FALLBACKS,
+                   MODEL_ALIASES=MODEL_ALIASES, MODEL_VERSIONS=MODEL_VERSIONS,
+                   MODEL_ENTRIES=MODEL_ENTRIES,
                    ALIAS=ALIAS, AGENT_SYSTEM=AGENT_SYSTEM,
                    CTX_CANDIDATES=CTX_CANDIDATES).items():
     globals()[_k] = _v
@@ -460,19 +518,23 @@ for _k, _v in dict(MODEL_ID=MODEL_ID, MODEL_VERSION=MODEL_VERSION,
 print("=" * 70)
 print(f"🎯 الموديل النشط : {MODEL_ID}  (v{MODEL_VERSION})")
 print(f"📥 مصدر التنزيل   : {MODEL_PULL_NAME}")
+print(f"🏷️ الاسم في OpenCode: {ALIAS}")
 print(f"🧷 بدائل           : {', '.join(MODEL_FALLBACKS) if MODEL_FALLBACKS else 'لا يوجد'}")
+print(f"🗂️ مجلد النسخة     : {arch_folder}/v{version}/")
 print("=" * 70)
 '''
 
 
-C5 = r'''# [5] سحب الموديل + اشتقاق alias + اختبار الأدوات
-#     يعتمد على سجل الخلية [4]: MODEL_PULL_NAME / MODEL_FALLBACKS / ALIAS / AGENT_SYSTEM / CTX_CANDIDATES
+C5 = r'''# [5] سحب الموديل + اشتقاق alias + اختبار الأدوات + نسخ احتياطي حقيقي على HuggingFace
+#     يعتمد على سجل الخلية [4]: MODEL_PULL_NAME / MODEL_FALLBACKS / MODEL_ALIASES / ALIAS / AGENT_SYSTEM / CTX_CANDIDATES
+import json
 import os
 import subprocess
+import threading
 import time
 import requests as _rq
 
-ALIAS = globals().get("ALIAS", "uncensored:32k")
+ALIAS = globals().get("ALIAS", "kaggle-agent/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4")
 
 # مرشّحو السحب: الموديل النشط من السجل أولاً ثم بدائله
 BASE_CANDIDATES = [globals().get("MODEL_PULL_NAME")] + list(globals().get("MODEL_FALLBACKS") or [])
@@ -578,6 +640,271 @@ def test_tool_calls(name: str) -> bool:
         return False
 
 
+# ======================= النسخ الاحتياطي الحقيقي على HuggingFace =======================
+_HF_BACKUP_THREAD = None
+_HF_BACKUP_STATE = {"status": "idle", "folder": "", "error": None, "started": None, "finished": None}
+
+
+def _ollama_models_root():
+    return os.environ.get("OLLAMA_MODELS") or os.path.join(os.path.expanduser("~"), ".ollama", "models")
+
+
+def _parse_ref(name):
+    raw = str(name or "").strip()
+    registry = "registry.ollama.ai"
+    if raw.startswith("hf.co/"):
+        raw = raw[len("hf.co/"):]
+        registry = "hf.co"
+    raw = raw.split("@")[0]
+    if ":" in raw.rsplit("/", 1)[-1]:
+        ref, tag = raw.rsplit(":", 1)
+    else:
+        ref, tag = raw, "latest"
+    parts = [p for p in ref.split("/") if p]
+    if len(parts) == 1:
+        owner, model = "library", parts[0]
+    elif len(parts) == 2:
+        owner, model = parts
+    else:
+        owner, model = parts[0], "/".join(parts[1:])
+    return registry, owner, model, tag
+
+
+def _sha_filename(digest):
+    return str(digest).replace("sha256:", "sha256-")
+
+
+def _find_ollama_manifest(base):
+    registry, owner, model, tag = _parse_ref(base)
+    root = _ollama_models_root()
+    direct = os.path.join(root, "manifests", registry, owner, model, tag)
+    if os.path.isfile(direct):
+        return direct
+    manifests_root = os.path.join(root, "manifests")
+    for dirpath, _dirs, files in os.walk(manifests_root):
+        if tag in files and os.path.basename(dirpath).lower() == model.lower():
+            return os.path.join(dirpath, tag)
+    return None
+
+
+def _version_for(base_name):
+    versions = globals().get("MODEL_VERSIONS") or {}
+    for k, v in versions.items():
+        if str(k).lower() == str(base_name).lower():
+            return int(v)
+    return 1
+
+
+def _hub_backup_complete(folder_rel, manifest):
+    """هل النسخة الحقيقية (كل الـ blobs بأحجامها) مرفوعة سابقاً؟"""
+    try:
+        from huggingface_hub import hf_hub_download
+        local = hf_hub_download(repo_id=HF_DATASET_REPO, filename=folder_rel + "/metadata.json",
+                                repo_type="dataset", token=HF_TOKEN)
+        with open(local, encoding="utf-8") as f:
+            meta = json.load(f)
+        if not meta.get("backup_complete"):
+            return False
+        layers = [manifest.get("config") or {}] + list(manifest.get("layers") or [])
+        want = {_sha_filename(l.get("digest")): int(l.get("size") or 0) for l in layers if l.get("digest")}
+        got = {str(k): int(v) for k, v in (meta.get("blobs") or {}).items()}
+        return all(got.get(k) == v for k, v in want.items())
+    except Exception:
+        return False
+
+
+def _hf_backup_model(base, version):
+    """يرفع ملفات الموديل الحقيقية (blobs + manifest) إلى HF dataset تحت مجلد واضح لكل إصدار."""
+    import hashlib
+    import shutil
+
+    folder_rel = f"{_model_folder(base)}/v{int(version)}"
+    _HF_BACKUP_STATE.update(status="preparing", folder=folder_rel, error=None,
+                            started=time.time(), finished=None)
+    print(f"\n🛡️ بدء النسخ الاحتياطي الحقيقي للموديل [{base}] → {HF_DATASET_REPO}/{folder_rel}/", flush=True)
+    try:
+        manifest_path = _find_ollama_manifest(base)
+        if not manifest_path:
+            raise RuntimeError(f"لم يتم العثور على manifest الخاص بـ {base} داخل {_ollama_models_root()}")
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest_raw = f.read()
+        manifest = json.loads(manifest_raw)
+        blobs_root = os.path.join(_ollama_models_root(), "blobs")
+        layers = [manifest.get("config") or {}] + list(manifest.get("layers") or [])
+        blob_items = []
+        seen_digests = set()
+        for layer in layers:
+            digest = str(layer.get("digest") or "")
+            if not digest.startswith("sha256:") or digest in seen_digests:
+                continue
+            seen_digests.add(digest)
+            src = os.path.join(blobs_root, _sha_filename(digest))
+            if not os.path.isfile(src):
+                raise RuntimeError(f"ملف الـ blob غير موجود: {src}")
+            size = os.path.getsize(src)
+            expect = int(layer.get("size") or 0)
+            if expect and size != expect:
+                raise RuntimeError(f"حجم الـ blob غير مطابق ({os.path.basename(src)}: {size} != {expect})")
+            blob_items.append({"digest": digest, "mediaType": layer.get("mediaType") or "",
+                               "size": size, "src": src})
+        model_layers = [b for b in blob_items if b["mediaType"].endswith(".image.model")]
+        if not model_layers:
+            raise RuntimeError("manifest لا يحتوي طبقة الموديل (image.model)")
+        if _hub_backup_complete(folder_rel, manifest):
+            print(f"✅ النسخة الحقيقية موجودة مسبقاً على HuggingFace: {folder_rel}/ — تخطي الرفع.", flush=True)
+            _HF_BACKUP_STATE.update(status="complete", finished=time.time())
+            return
+
+        stage_root = os.path.join(WORKDIR, "hf_backup")
+        stage_dir = os.path.join(stage_root, folder_rel)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        os.makedirs(os.path.join(stage_dir, "blobs"), exist_ok=True)
+        with open(os.path.join(stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            f.write(manifest_raw)
+        model_layer = model_layers[0]
+        reg, owner, model, tag = _parse_ref(base)
+        restore_txt = (
+            "استعادة الموديل بدون المزوّد الأصلي (Restore without the original provider):\n"
+            "1) نزّل مجلد هذه النسخة كاملاً من مستودع HuggingFace.\n"
+            "2) انسخ كل ملفات blobs/ إلى ~/.ollama/models/blobs/ (الأسماء كما هي sha256-...).\n"
+            f"3) انسخ manifest.json إلى ~/.ollama/models/manifests/{reg}/{owner}/{model}/{tag}.\n"
+            f"4) نفّذ: ollama list  (سيظهر {base}) ثم: ollama run {base}\n\n"
+            f"الموديل: {base}\nالإصدار: v{int(version)}\n"
+            f"ملف الأوزان: blobs/{_sha_filename(model_layer['digest'])}\n"
+            f"الحجم: {model_layer['size']} بايت\n"
+            f"SHA256: {str(model_layer['digest']).split(':', 1)[-1]}\n"
+        )
+        with open(os.path.join(stage_dir, "RESTORE.txt"), "w", encoding="utf-8") as f:
+            f.write(restore_txt)
+        for b in blob_items:
+            dst = os.path.join(stage_dir, "blobs", _sha_filename(b["digest"]))
+            if os.path.exists(dst):
+                continue
+            try:
+                os.link(b["src"], dst)
+            except Exception:
+                try:
+                    os.symlink(b["src"], dst)
+                except FileExistsError:
+                    pass
+        try:
+            show = subprocess.run(["ollama", "show", base, "--modelfile"],
+                                  capture_output=True, text=True, timeout=120)
+            if show.returncode == 0 and show.stdout.strip():
+                with open(os.path.join(stage_dir, "Modelfile"), "w", encoding="utf-8") as f:
+                    f.write(show.stdout)
+        except Exception:
+            pass
+        meta = {
+            "schema": 1,
+            "model": base,
+            "version": int(version),
+            "folder": folder_rel,
+            "created": _now(),
+            "backup_complete": False,
+            "manifest_sha256": hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest(),
+            "blobs": {_sha_filename(b["digest"]): b["size"] for b in blob_items},
+            "model_layer": {"digest": model_layer["digest"], "size": model_layer["size"]},
+            "total_bytes": sum(b["size"] for b in blob_items),
+            "restore": f"https://huggingface.co/datasets/{HF_DATASET_REPO}/tree/main/{folder_rel}",
+            "note": "نسخة حقيقية كاملة من ملفات الموديل — تعمل حتى لو حُذف الموديل من المزوّد الأصلي.",
+        }
+        with open(os.path.join(stage_dir, "metadata.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        _HF_BACKUP_STATE.update(status="uploading")
+        total_gb = meta["total_bytes"] / (1024 ** 3)
+        print(f"📤 رفع {len(blob_items)} ملفات ({total_gb:.1f} GB) إلى HuggingFace... قد يستغرق وقتاً", flush=True)
+        api_hf = _ensure_hf()
+        try:
+            api_hf.upload_large_folder(repo_id=HF_DATASET_REPO, repo_type="dataset",
+                                       folder_path=stage_root, num_workers=2, print_report=False)
+        except AttributeError:
+            api_hf.upload_folder(repo_id=HF_DATASET_REPO, repo_type="dataset",
+                                 folder_path=stage_root, commit_message=f"backup {base} v{int(version)}")
+
+        remote = {}
+        try:
+            for item in api_hf.list_repo_tree(HF_DATASET_REPO, path_in_repo=folder_rel,
+                                              repo_type="dataset", recursive=True):
+                if getattr(item, "path", None) and hasattr(item, "size"):
+                    remote[item.path] = int(item.size or 0)
+        except Exception as e:
+            print(f"⚠️ تعذر قراءة شجرة المستودع للتحقق: {e}", flush=True)
+        missing = []
+        for b in blob_items:
+            rel = folder_rel + "/blobs/" + _sha_filename(b["digest"])
+            if not remote or remote.get(rel) != b["size"]:
+                missing.append(rel)
+        if missing:
+            raise RuntimeError("التحقق فشل — ملفات ناقصة أو بأحجام مختلفة: " + ", ".join(missing[:4]))
+
+        meta["backup_complete"] = True
+        meta["verified_at"] = _now()
+        with open(os.path.join(stage_dir, "metadata.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        api_hf.upload_file(path_or_fileobj=json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+                           path_in_repo=folder_rel + "/metadata.json",
+                           repo_id=HF_DATASET_REPO, repo_type="dataset",
+                           commit_message=f"backup complete {base} v{int(version)}")
+        _HF_BACKUP_STATE.update(status="complete", finished=time.time())
+        print(f"✅ تم تخزين الموديل الحقيقي على HuggingFace ومطابقة الأحجام: {folder_rel}/", flush=True)
+        print(f"🔗 https://huggingface.co/datasets/{HF_DATASET_REPO}/tree/main/{folder_rel}", flush=True)
+    except Exception as e:
+        _HF_BACKUP_STATE.update(status="error", error=f"{type(e).__name__}: {str(e)[:300]}", finished=time.time())
+        print(f"⚠️ فشل النسخ الاحتياطي الحقيقي للموديل: {type(e).__name__}: {str(e)[:300]}", flush=True)
+
+
+def start_hf_backup_async(base, version):
+    global _HF_BACKUP_THREAD
+    if _HF_BACKUP_THREAD is not None and _HF_BACKUP_THREAD.is_alive():
+        return _HF_BACKUP_THREAD
+    _HF_BACKUP_THREAD = threading.Thread(target=_hf_backup_model, args=(base, version),
+                                         daemon=True, name="hf-model-backup")
+    _HF_BACKUP_THREAD.start()
+    return _HF_BACKUP_THREAD
+
+
+def restore_from_hf(base, version):
+    """استعادة الموديل من النسخة الحقيقية على HuggingFace إذا فشل السحب من المزوّد."""
+    import shutil
+    try:
+        from huggingface_hub import hf_hub_download
+        folder_rel = f"{_model_folder(base)}/v{int(version)}"
+        print(f"♻️ محاولة الاستعادة من نسخة HuggingFace: {HF_DATASET_REPO}/{folder_rel}/", flush=True)
+        mp = hf_hub_download(repo_id=HF_DATASET_REPO, filename=folder_rel + "/manifest.json",
+                             repo_type="dataset", token=HF_TOKEN)
+        with open(mp, encoding="utf-8") as f:
+            manifest = json.load(f)
+        reg, owner, model, tag = _parse_ref(base)
+        root = _ollama_models_root()
+        blobs_dir = os.path.join(root, "blobs")
+        manifest_dir = os.path.join(root, "manifests", reg, owner, model)
+        os.makedirs(blobs_dir, exist_ok=True)
+        os.makedirs(manifest_dir, exist_ok=True)
+        layers = [manifest.get("config") or {}] + list(manifest.get("layers") or [])
+        for layer in layers:
+            digest = str(layer.get("digest") or "")
+            if not digest.startswith("sha256:"):
+                continue
+            name = _sha_filename(digest)
+            dst = os.path.join(blobs_dir, name)
+            expect = int(layer.get("size") or 0)
+            if os.path.isfile(dst) and (not expect or os.path.getsize(dst) == expect):
+                continue
+            tmp = hf_hub_download(repo_id=HF_DATASET_REPO, filename=folder_rel + "/blobs/" + name,
+                                  repo_type="dataset", token=HF_TOKEN)
+            shutil.copyfile(tmp, dst + ".part")
+            os.replace(dst + ".part", dst)
+            print(f"   ⬇️ {name} ({expect / (1024 ** 3):.2f} GB)", flush=True)
+        shutil.copyfile(mp, os.path.join(manifest_dir, tag))
+        print(f"✅ تمت استعادة [{base}] من HuggingFace إلى Ollama.", flush=True)
+        return True
+    except Exception as e:
+        print(f"⚠️ تعذرت الاستعادة من HuggingFace: {type(e).__name__}: {str(e)[:200]}", flush=True)
+        return False
+
+
 # ----------------------------- 0) فحص المساحة -----------------------------
 free = disk_free_gb()
 print(f"💾 مساحة حرة قبل التحميل: {free:.1f} GB")
@@ -588,21 +915,35 @@ if 0 < free < 30:
     print("   !ollama rm <اسم-المودل-القديم>")
     print(f"   لا تحذف {ALIAS} — هو المودل الجديد.")
 
-# ----------------------------- 1) سحب الأساس -----------------------------
+# ----------------------------- 1) سحب الأساس (أو الاستعادة من نسخة HF) -----------------------------
 base = None
+base_cand = None
 for cand in BASE_CANDIDATES:
     if pull_model(cand):
         base = resolve_local_name(cand)
+        base_cand = cand
         print(f"\n✅ الأساس الجاهز: {base}")
         break
     print(f"⚠️ فشل سحب {cand} — تجربة البديل...")
 
 if not base:
-    raise RuntimeError("❌ تعذر سحب أي مودل. تحقق من Internet=On ومن المساحة الحرة.")
+    for cand in BASE_CANDIDATES:
+        if restore_from_hf(cand, _version_for(cand)):
+            base = resolve_local_name(cand)
+            base_cand = cand
+            if base:
+                break
+if not base:
+    raise RuntimeError("❌ تعذر سحب أي مودل (ولا توجد نسخة احتياطية قابلة للاستعادة). تحقق من Internet=On ومن المساحة الحرة.")
 
 os.system("ollama list")
 
-# ----------------------------- 2) اشتقاق alias -----------------------------
+# ابدأ رفع النسخة الحقيقية (ملفات الموديل) إلى HuggingFace في الخلفية فوراً
+start_hf_backup_async(base, _version_for(base_cand or base))
+
+# ----------------------------- 2) اشتقاق alias واضح حسب الموديل الفعلي -----------------------------
+_alias_map = globals().get("MODEL_ALIASES") or {}
+ALIAS = _alias_map.get(base_cand) or _alias_map.get(base) or _alias_for(base)
 chosen_ctx = None
 for ctx in CTX_CANDIDATES:
     print(f"\n🧪 إنشاء {ALIAS} من {base} بسياق {ctx:,} ...")
@@ -646,9 +987,11 @@ else:
 _fixed_public = globals().get("PUBLIC_URL", "https://armful-spew-poking.ngrok-free.dev").rstrip("/")
 print("\n" + "=" * 70)
 print("🎯 Active Model :", MODEL_NAME)
+print("🏷️ Model ID     :", ALIAS, "  (اختره من واجهة OpenCode Desktop)")
 print(f"🔗 apiBase      : {_fixed_public}/v1   (رابط ثابت — لا يتغير)")
 print("🔑 apiKey       : نفس مفتاح البروكسي (Authorization: Bearer <key>)")
 print("🧠 num_ctx      :", f"{chosen_ctx:,}")
+print("🛡️ نسخة HF      :", _HF_BACKUP_STATE.get("folder") or "—", "| الحالة:", _HF_BACKUP_STATE.get("status"))
 print("=" * 70)
 print("شغّل الخلية [6] (وكيل VPS) ليتصل هذا الحساب بخادم التحكم ويصبح جاهزاً للخدمة.")
 print("ثم: !ollama ps   — يجب أن يظهر 100% GPU.")
@@ -836,7 +1179,7 @@ if _PUBLIC_WS:
 _AGENT_TOKEN = globals().get("AGENT_TOKEN", "")
 _PROXY_URL = f"http://127.0.0.1:{globals().get('_PROXY_PORT_', 8100)}"
 _PROXY_KEY = globals().get("_API_KEY_", globals().get("API_KEY", ""))
-_MODEL_NAME = globals().get("MODEL_NAME", "uncensored:32k")
+_MODEL_NAME = globals().get("MODEL_NAME", "kaggle-agent/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4")
 _MODEL_CTX = globals().get("MODEL_NUM_CTX")
 _KAGGLE_CONTAINER = ""
 try:
@@ -1079,7 +1422,7 @@ else:
     t0 = time.time()
     try:
         res = requests.post(_PUBLIC_BASE + "/chat/completions", headers=_auth, json={
-            "model": globals().get("MODEL_NAME", "uncensored:32k"),
+            "model": globals().get("MODEL_NAME", "kaggle-agent/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4"),
             "messages": [
                 {"role": "system", "content": "You are an expert software engineer assistant."},
                 {"role": "user", "content": "Write a python function to check if a number is prime, with docstring."},
@@ -1152,7 +1495,9 @@ while not _stop_now():
     _ws_state = "✅ متصل" if (_thread is not None and _thread.is_alive() and _state.get("connected")) else "⏳ إعادة اتصال"
     _ready = "جاهز" if _state.get("ready") else "غير جاهز"
 
-    print(f"[{_now}] 💓 نبضة #{_heartbeat_n} | RAM: {_ram}% | Ollama: {_ollama_ok} | البروكسي: {_proxy_ok} | وكيل VPS: {_ws_state} ({_ready}) | طلبات: {_state.get('requests', 0)}", flush=True)
+    _bk = globals().get("_HF_BACKUP_STATE") or {}
+    _bk_txt = str(_bk.get("status", "—")) + (f" ({_bk.get('error')})" if _bk.get("status") == "error" else "")
+    print(f"[{_now}] 💓 نبضة #{_heartbeat_n} | RAM: {_ram}% | Ollama: {_ollama_ok} | البروكسي: {_proxy_ok} | وكيل VPS: {_ws_state} ({_ready}) | طلبات: {_state.get('requests', 0)} | النسخة الاحتياطية HF: {_bk_txt}", flush=True)
     _slept = 0
     while _slept < 60 and not _stop_now():
         time.sleep(5)

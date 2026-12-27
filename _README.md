@@ -12,27 +12,40 @@ tags:
 - kaggle
 ---
 
-# 🗂️ Kaggle Uncensored Models — Registry
+# 🗂️ Kaggle Uncensored Models — Registry + Real Backups
 
-سجل (Registry) لموديلات **uncensored / abliterated** الجاهزة للتشغيل عبر Ollama على كاجل.
+سجل (Registry) لموديلات **uncensored / abliterated** الجاهزة للتشغيل عبر Ollama على كاجل،
+مع **نسخ احتياطية حقيقية** لملفات الموديل كاملةً على Hugging Face.
 
 - **الملف الرئيسي:** [`models.json`](./models.json) — يقرأه الـ Notebook تلقائياً.
-- جميع المستودعات المصدرية **موثّقة فعلياً** على Hugging Face (ليست أسماء مُقدّرة).
-- طريقة الجلب في الـ Notebook: `ollama pull hf.co/<repo>:<QUANT>`
+- **الموديل النشط:** `fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4`
+- **الاسم في OpenCode Desktop:** `kaggle-agent/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4`
+- **البديل:** `byczech/glm-4.7-flash-uncensored-16G-AU-IQ3_M:30b`
 
-## الموديلات (3)
+## 📁 تسمية المجلدات (واضحة — ليست اختصارات)
 
-| id | الموديل | القياس | السياق | المصدر (HF GGUF) | رقع الكمّية |
-|---|---|---|---|---|---|
-| `dolphin3-8b` | Dolphin 3.0 Llama 3.1 8B (Uncensored) | 8B | 32,768 | `cognitivecomputations/dolphin3.0-llama3.1-8B-GGUF` | F16, Q2_K, Q3_K, Q3_K_L, Q3_K_M, Q3_K_S, Q4_0, Q4_1, Q4_K, Q4_K_M, Q4_K_S, Q5_0, Q5_1, Q5_K, Q5_K_M, Q5_K_S, Q6_K, Q8_0 |
-| `qwen2.5-coder-7b` | Qwen2.5 Coder 7B Instruct | 7B | 32,768 | `bartowski/Qwen2.5-Coder-7B-Instruct-GGUF` | F16, IQ2_M, IQ3_M, IQ3_XS, IQ4_XS, Q2_K, Q2_K_L, Q3_K_L, Q3_K_M, Q3_K_S, Q3_K_XL, Q4_0, Q4_0_4_4, Q4_0_4_8, Q4_0_8_8, Q4_K_L, Q4_K_M, Q4_K_S, Q5_K_L, Q5_K_M, Q5_K_S, Q6_K, Q6_K_L, Q8_0 |
-| `hermes-3-8b` | Nous Hermes 3 Llama 3.1 8B | 8B | 32,768 | `bartowski/Hermes-3-Llama-3.1-8B-GGUF` | IQ2_M, IQ3_M, IQ3_XS, IQ4_XS, Q2_K, Q2_K_L, Q3_K_L, Q3_K_M, Q3_K_S, Q3_K_XL, Q4_K_L, Q4_K_M, Q4_K_S, Q5_K_L, Q5_K_M, Q5_K_S, Q6_K, Q6_K_L, Q8_0 |
+```
+models/<owner>/<model>/<tag>/v<n>/
+  manifest.json     # manifest الأصلي من Ollama
+  blobs/            # ملفات الموديل الفعلية (sha256-…) — ليست مجرد معلومات
+  metadata.json     # تفاصيل الإصدار + الأحجام + backup_complete
+  Modelfile         # نسخة من Modelfile إن توفرت
+  RESTORE.txt       # خطوات الاستعادة بدون المزوّد الأصلي
+  entry.json        # إدخال السجل لهذا الإصدار
+```
 
-## رقع الكمّية المدعومة
-`Q2_K`, `Q3_K_*`, `Q4_0`, `Q4_K_M`, `Q5_K_*`, `Q6_K`, `Q8_0`, `F16`, وبعض `IQ*` (حسب المستودع).
+أمثلة:
+- `models/fredrezones55/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/Q4/v2/`
+- `models/byczech/glm-4.7-flash-uncensored-16G-AU-IQ3_M/30b/v1/`
 
-## التخزين/الكاش
-يمكن لهذا المستودع أن يعمل أيضاً كـ **كاش دائم**: يرفع الـ Notebook ملفات GGUF إلى
-`models/<id>/<QUANT>/` لتسريع الجلسات اللاحقة (`mirror_to_hf` في الـ Notebook).
+## 🛡️ التخزين الحقيقي والاستعادة
 
-> ⚠️ الموديلات مملوكة لمُنشئيها على Hugging Face؛ هذا المستودع فهرس/كاش فقط.
+- الـ Notebook يسحب الموديل من المزوّد (`ollama pull`) ثم يرفع **ملفات الـ blobs الفعلية + manifest**
+  إلى هذا المستودع تحت مجلد الإصدار المطابق، ويتحقق من الأحجام بعد الرفع.
+- **لكل إصدار جديد** (`version` في `models.json`) مجلد `v<n>` مستقل — الإصدارات القديمة تبقى محفوظة.
+- إذا حُذف الموديل من المزوّد أو فشل سحبه، يستعيده الـ Notebook تلقائياً من النسخة الموجودة هنا
+  (`restore_from_hf`) ويعمل بدون إنترنت من المزوّد الأصلي.
+- للاستعادة اليدوية: انسخ `blobs/*` إلى `~/.ollama/models/blobs/` و`manifest.json` إلى
+  `~/.ollama/models/manifests/registry.ollama.ai/<owner>/<model>/<tag>` ثم `ollama list`.
+
+> ⚠️ الموديلات مملوكة لمُنشئيها الأصليين؛ هذا المستودع يحتفظ بنسخة احتياطية لاستمرارية الخدمة.

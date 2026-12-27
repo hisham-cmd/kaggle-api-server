@@ -328,11 +328,17 @@ def _alias_for(name):
 
 
 def _ensure_hf():
+    need_install = False
     try:
         import huggingface_hub  # noqa: F401
+        from huggingface_hub import HfApi
+        if not hasattr(HfApi, "upload_large_folder"):
+            need_install = True
     except Exception:
-        print("⏳ تثبيت huggingface_hub...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
+        need_install = True
+    if need_install:
+        print("⏳ تثبيت/تحديث huggingface_hub + hf_xet...")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub", "hf_xet"], check=False)
     from huggingface_hub import HfApi
     return HfApi(token=HF_TOKEN)
 

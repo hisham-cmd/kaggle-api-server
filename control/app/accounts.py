@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Kaggle API monitor: حالة آخر تشغيل + حصة GPU الأسبوعية + وقت الانتظار المقدر لكل حساب."""
+"""Kaggle API monitor: حالة الجلسة النشطة (بأي إصدار) + حصة GPU الأسبوعية + وقت الانتظار المقدر.
+
+ملاحظة مهمة: `kernels/status` بدون versionLabel يعكس حالة *أحدث إصدار محفوظ* فقط،
+لذلك بعد أي QUICK_SAVE يظهر «مكتمل» حتى لو كانت هناك جلسة أقدم تعمل أو في الطابور.
+لذلك يفحص المراقب الإصدارات الأخيرة (vN..) ويختار الجلسة النشطة الحقيقية.
+"""
 from __future__ import annotations
 
 import asyncio
 import statistics
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import httpx
@@ -17,7 +22,11 @@ KAGGLE_API = "https://www.kaggle.com/api/v1"
 DEFAULT_QUEUE_WAIT_SECONDS = 45 * 60  # تقدير أولي حتى تتوفر قياسات حقيقية من الجلسات السابقة
 SESSION_LIMIT_SECONDS = 12 * 3600      # حد جلسة Kaggle الواحدة
 QUOTA_CACHE_SECONDS = 40.0
+META_CACHE_SECONDS = 60.0
+VERSION_SCAN_DEPTH = 20
+VERSION_SCAN_SECONDS = 45.0
 QUEUE_HISTORY_LIMIT = 20
+ACTIVE_STATUSES = {"queued", "running", "cancelrequested"}
 
 
 def _duration_seconds(value) -> float | None:
@@ -35,6 +44,23 @@ def _duration_seconds(value) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _pick_active(active: dict[str, str]) -> tuple[str | None, str | None]:
+    """يختار الجلسة الأهم: running قبل queued، وعند التساوي الأحدث إصداراً."""
+    if not active:
+        return None, None
+
+    def rank(item):
+        label, status = item
+        try:
+            num = int(str(label).lstrip("v"))
+        except ValueError:
+            num = 0
+        return (1 if status == "running" else 0, num)
+
+    label, status = max(active.items(), key=rank)
+    return label, status
 
 
 @dataclass
@@ -58,6 +84,9 @@ class AccountStatus:
     quota_error: str | None = None
 
     # ---- الطابور والجلسة ----
+    active_version: str | None = None
+    other_active_versions: list[str] = field(default_factory=list)
+    latest_version: int | None = None
     queue_since: float | None = None
     run_since: float | None = None
     queue_elapsed_seconds: float | None = None
@@ -87,6 +116,9 @@ class KaggleMonitor:
         self._client: httpx.AsyncClient | None = None
         self._poll_lock = asyncio.Lock()
         self._quota_cache: dict[str, tuple[float, dict]] = {}
+        self._meta_cache: dict[str, tuple[float, dict]] = {}
+        self._scans: dict[str, dict] = {}
+        self._active_label: dict[str, str | None] = {}
         self.queue_history: dict[str, list[float]] = {}
         self.tracking: dict[str, dict] = {}
         self._load_persisted()
@@ -183,40 +215,160 @@ class KaggleMonitor:
         self._quota_cache[acc.key] = (now, result)
         return result
 
-    async def _fetch_account(self, client: httpx.AsyncClient, acc: Account) -> AccountStatus:
-        previous = self.status.get(acc.key)
-        new = AccountStatus(key=acc.key, username=acc.username, checked_at=time.time())
-        headers = {"Authorization": f"Bearer {acc.token}"}
+    async def _fetch_meta(self, client: httpx.AsyncClient, acc: Account, headers: dict, now: float) -> dict:
+        """آخر رقم إصدار محفوظ (currentVersionNumber) عبر kernels/pull."""
+        cached = self._meta_cache.get(acc.key)
+        if cached and now - cached[0] < META_CACHE_SECONDS:
+            return cached[1]
+        meta = {"latest_version": 0, "title": "", "last_run_time": None}
         try:
             r = await client.get(
-                f"{KAGGLE_API}/kernels/status",
+                f"{KAGGLE_API}/kernels/pull",
                 params={"userName": acc.username, "kernelSlug": acc.slug},
                 headers=headers,
             )
             if r.status_code == 200:
+                md = (r.json() or {}).get("metadata") or {}
                 try:
-                    data = r.json()
-                except Exception:
-                    data = {}
-                new.kernel_status = str(data.get("status") or "unknown")
-                new.failure_message = str(data.get("failureMessage") or "")
-            elif r.status_code in (401, 403):
-                new.kernel_status = "auth_error"
-                new.error = f"Kaggle رفض المفتاح (HTTP {r.status_code})"
-            elif r.status_code == 404:
-                new.kernel_status = "not_found"
-                new.error = "لم يتم العثور على هذا الـ notebook لهذا الحساب"
-            else:
-                new.kernel_status = previous.kernel_status if previous else "unknown"
-                new.error = f"Kaggle API HTTP {r.status_code}"
-        except Exception as e:  # network / timeout
+                    meta["latest_version"] = int(md.get("currentVersionNumber") or 0)
+                except (TypeError, ValueError):
+                    pass
+                meta["title"] = str(md.get("title") or "")
+                meta["last_run_time"] = md.get("lastRunTime")
+        except Exception:
+            pass
+        self._meta_cache[acc.key] = (now, meta)
+        return meta
+
+    async def _fetch_status(self, client: httpx.AsyncClient, acc: Account, headers: dict,
+                            label: str | None = None) -> str:
+        params = {"userName": acc.username, "kernelSlug": acc.slug}
+        if label:
+            params["versionLabel"] = label
+        try:
+            r = await client.get(f"{KAGGLE_API}/kernels/status", params=params, headers=headers)
+            if r.status_code == 200:
+                return str((r.json() or {}).get("status") or "").strip().lower()
+            if r.status_code in (401, 403):
+                return "__auth__"
+            if r.status_code == 404:
+                return "__notfound__"
+            return ""
+        except Exception:
+            return ""
+
+    async def scan_active(self, account: Account, force: bool = False) -> dict:
+        """يحدد حالة الجلسة الحقيقية النشطة للحساب (بأي إصدار) مع فحص الإصدارات الأخيرة عند اللزوم."""
+        now = time.time()
+        client = await self._get_client()
+        headers = {"Authorization": f"Bearer {account.token}"}
+        meta = await self._fetch_meta(client, account, headers, now)
+        latest_status = await self._fetch_status(client, account, headers, None)
+        latest = int(meta.get("latest_version") or 0)
+
+        # جلسة الإصدار الأحدث نفسه نشطة؟
+        if latest_status in ACTIVE_STATUSES:
+            lab = f"v{latest}" if latest else None
+            if lab:
+                self._active_label[account.key] = lab
+            scan = {
+                "ts": now, "latest_version": latest, "latest_status": latest_status,
+                "active": ({lab: latest_status} if lab else {}),
+                "active_label": lab, "effective_status": latest_status,
+                "meta": meta, "scanned": False,
+            }
+            self._scans[account.key] = scan
+            return scan
+
+        # جلسة أقدم معروفة من فحص سابق؟
+        label = self._active_label.get(account.key)
+        if label and not force:
+            st = await self._fetch_status(client, account, headers, label)
+            if st in ACTIVE_STATUSES:
+                cached = self._scans.get(account.key) or {}
+                active = dict(cached.get("active") or {})
+                active[label] = st
+                return {
+                    "ts": now, "latest_version": latest, "latest_status": latest_status,
+                    "active": active, "active_label": label, "effective_status": st,
+                    "meta": meta, "scanned": False,
+                }
+            self._active_label[account.key] = None
+
+        if not force:
+            cached = self._scans.get(account.key)
+            if (cached and cached.get("latest_version") == latest
+                    and now - cached.get("ts", 0) < VERSION_SCAN_SECONDS
+                    and not cached.get("active")):
+                return cached
+
+        # فحص الإصدارات الأخيرة للعثور على جلسة queued/running تابعة لإصدار أقدم
+        active: dict[str, str] = {}
+        if latest > 0:
+            labels = [f"v{v}" for v in range(max(1, latest - VERSION_SCAN_DEPTH + 1), latest + 1)]
+            results = await asyncio.gather(
+                *[self._fetch_status(client, account, headers, lab) for lab in labels],
+                return_exceptions=True,
+            )
+            for lab, st in zip(labels, results):
+                if isinstance(st, str) and st in ACTIVE_STATUSES:
+                    active[lab] = st
+        active_label, effective = _pick_active(active)
+        if effective is None:
+            effective = latest_status
+        self._active_label[account.key] = active_label
+        scan = {
+            "ts": now, "latest_version": latest, "latest_status": latest_status,
+            "active": active, "active_label": active_label,
+            "effective_status": effective, "meta": meta, "scanned": True,
+        }
+        self._scans[account.key] = scan
+        return scan
+
+    async def _fetch_account(self, client: httpx.AsyncClient, acc: Account) -> AccountStatus:
+        previous = self.status.get(acc.key)
+        new = AccountStatus(key=acc.key, username=acc.username, checked_at=time.time())
+        headers = {"Authorization": f"Bearer {acc.token}"}
+
+        try:
+            scan = await self.scan_active(acc)
+        except Exception as e:
             old = previous or AccountStatus(key=acc.key, username=acc.username)
             old.checked_at = time.time()
             old.error = f"{type(e).__name__}: {str(e)[:160]}"
             return old
 
-        # Best effort: last run time + title from the kernels list.
-        if new.kernel_status not in ("auth_error",):
+        latest_status = str(scan.get("latest_status") or "")
+        if latest_status == "__auth__":
+            new.kernel_status = "auth_error"
+            new.error = "Kaggle رفض المفتاح (HTTP 401/403)"
+        elif latest_status == "__notfound__":
+            new.kernel_status = "not_found"
+            new.error = "لم يتم العثور على هذا الـ notebook لهذا الحساب"
+        else:
+            effective = str(scan.get("effective_status") or "")
+            if effective:
+                new.kernel_status = effective
+            elif previous is not None and previous.kernel_status:
+                new.kernel_status = previous.kernel_status
+            else:
+                new.kernel_status = "unknown"
+            if effective not in ACTIVE_STATUSES and scan.get("latest_status") not in ("", "__auth__", "__notfound__"):
+                new.error = None
+
+        if new.kernel_status not in ("auth_error", "not_found"):
+            new.active_version = scan.get("active_label")
+            active = scan.get("active") or {}
+            new.other_active_versions = sorted(
+                (lab for lab in active if lab != new.active_version),
+                key=lambda x: int(str(x).lstrip("v") or 0),
+            )
+            try:
+                new.latest_version = int(scan.get("latest_version") or 0) or None
+            except (TypeError, ValueError):
+                new.latest_version = None
+
+            # Best effort: last run time + title from the kernels list.
             try:
                 lr = await client.get(
                     f"{KAGGLE_API}/kernels/list",
@@ -235,28 +387,35 @@ class KaggleMonitor:
             except Exception:
                 pass
 
-        # حصة GPU المجانية الأسبوعية (مع الاحتفاظ بآخر قيمة ناجحة عند فشل القراءة).
-        quota = await self._fetch_quota(client, acc, time.time())
-        if quota.get("quota_error") and quota.get("gpu_total_seconds") is None:
-            if previous is not None:
-                new.gpu_used_seconds = previous.gpu_used_seconds
-                new.gpu_reserved_seconds = previous.gpu_reserved_seconds
-                new.gpu_total_seconds = previous.gpu_total_seconds
-                new.gpu_remaining_seconds = previous.gpu_remaining_seconds
-                new.quota_refresh_time = previous.quota_refresh_time
-                new.quota_checked_at = previous.quota_checked_at
-            new.quota_error = quota.get("quota_error")
-        else:
-            for field_name in (
-                "gpu_used_seconds",
-                "gpu_reserved_seconds",
-                "gpu_total_seconds",
-                "gpu_remaining_seconds",
-                "quota_refresh_time",
-                "quota_checked_at",
-            ):
-                setattr(new, field_name, quota.get(field_name))
-            new.quota_error = None
+            # حصة GPU المجانية الأسبوعية (مع الاحتفاظ بآخر قيمة ناجحة عند فشل القراءة).
+            quota = await self._fetch_quota(client, acc, time.time())
+            if quota.get("quota_error") and quota.get("gpu_total_seconds") is None:
+                if previous is not None:
+                    new.gpu_used_seconds = previous.gpu_used_seconds
+                    new.gpu_reserved_seconds = previous.gpu_reserved_seconds
+                    new.gpu_total_seconds = previous.gpu_total_seconds
+                    new.gpu_remaining_seconds = previous.gpu_remaining_seconds
+                    new.quota_refresh_time = previous.quota_refresh_time
+                    new.quota_checked_at = previous.quota_checked_at
+                new.quota_error = quota.get("quota_error")
+            else:
+                for field_name in (
+                    "gpu_used_seconds",
+                    "gpu_reserved_seconds",
+                    "gpu_total_seconds",
+                    "gpu_remaining_seconds",
+                    "quota_refresh_time",
+                    "quota_checked_at",
+                ):
+                    setattr(new, field_name, quota.get(field_name))
+                new.quota_error = None
+        elif previous is not None:
+            new.gpu_used_seconds = previous.gpu_used_seconds
+            new.gpu_reserved_seconds = previous.gpu_reserved_seconds
+            new.gpu_total_seconds = previous.gpu_total_seconds
+            new.gpu_remaining_seconds = previous.gpu_remaining_seconds
+            new.quota_refresh_time = previous.quota_refresh_time
+            new.quota_checked_at = previous.quota_checked_at
         return new
 
     # --------------------------------------------------------------- timing

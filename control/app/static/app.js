@@ -263,9 +263,14 @@
     const kgLabel = KG_LABEL[kgStatus] || kgStatus;
     const kgTone = KG_TONE[kgStatus] || 'status-unknown';
     const kgHint = KG_HINT[kgStatus] || KG_HINT.unknown;
-    const kgWhen = kg.last_run_time
+    const kgWhenBase = kg.last_run_time
       ? `آخر تشغيل: <bdi dir="ltr">${esc(fmtIso(kg.last_run_time))}</bdi>`
       : (kg.checked_at ? `آخر فحص: <bdi dir="ltr">${esc(fmtTime(kg.checked_at))}</bdi>` : '—');
+    const kgWhen = `${kgWhenBase}${kg.active_version ? ` • نسخة <bdi dir="ltr">${esc(kg.active_version)}</bdi>` : ''}`;
+    const otherVersions = Array.isArray(kg.other_active_versions) ? kg.other_active_versions : [];
+    const otherSessions = otherVersions.length
+      ? `<div class="error-box">⚠️ توجد جلسات أخرى نشطة/في الانتظار لهذا الحساب: <bdi dir="ltr">${esc(otherVersions.join(', '))}</bdi>${kg.active_version ? ` (الجلسة المعروضة <bdi dir="ltr">${esc(kg.active_version)}</bdi>)` : ''} — أوقفها من صفحة Kaggle لتبقى جلسة واحدة فقط.</div>`
+      : '';
     const agentTone = ag.connected ? (ag.ready ? 'st-ok' : 'st-warn') : 'st-off';
     const agentLabel = ag.connected ? (ag.ready ? 'متصل وجاهز' : 'متصل — غير جاهز') : 'غير متصل';
     const lastReq = (d.request_log || []).find((r) => r.account_key === a.key);
@@ -352,6 +357,7 @@
             <div class="detail-row"><span>طلبات الوكيل</span><span>${esc(fmtNum(ag.requests || 0))}</span></div>
           </div>
           ${kgErr}
+          ${otherSessions}
         </div>
       </div>
 

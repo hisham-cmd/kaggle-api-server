@@ -132,9 +132,29 @@ def _account_lock(key: str) -> asyncio.Lock:
 
 
 async def fetch_kaggle_status(account: Account) -> str:
-    """قراءة حالة آخر تشغيل للـ Notebook من Kaggle API (queued/running/complete/error...)."""
+    """حالة الجلسة النشطة الحقيقية للحساب (بأي إصدار) — وليس فقط حالة آخر إصدار محفوظ."""
     if not account.token or not account.slug:
         return ""
+    if monitor is not None:
+        try:
+            scan = await monitor.scan_active(account, force=True)
+            active = scan.get("active") or {}
+            if active:
+                def _rank(item):
+                    label, status = item
+                    try:
+                        num = int(str(label).lstrip("v"))
+                    except ValueError:
+                        num = 0
+                    return (1 if status == "running" else 0, num)
+                _, status = max(active.items(), key=_rank)
+                if status:
+                    return status
+            latest = str(scan.get("latest_status") or "")
+            if latest and not latest.startswith("__"):
+                return latest
+        except Exception:
+            pass
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             r = await client.get(

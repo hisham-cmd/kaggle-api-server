@@ -18,12 +18,14 @@
 
   const KG_LABEL = {
     queued: 'في الانتظار', running: 'قيد التشغيل', complete: 'مكتمل', error: 'فشل آخر تشغيل',
-    cancelAcknowledged: 'ملغى', cancelRequested: 'إلغاء قيد التنفيذ', newScript: 'جديد',
+    cancelacknowledged: 'ملغى', cancelrequested: 'إلغاء قيد التنفيذ', newscript: 'جديد',
+    queuedstale: 'عالق في الطابور',
     auth_error: 'مفتاح مرفوض', not_found: 'غير موجود', unknown: 'غير معروف',
   };
   const KG_TONE = {
     queued: 'status-queued', running: 'status-running', complete: 'status-complete',
-    error: 'status-error', cancelAcknowledged: 'status-cancel', cancelRequested: 'status-cancel',
+    error: 'status-error', cancelacknowledged: 'status-cancel', cancelrequested: 'status-cancel',
+    queuedstale: 'status-warn',
     auth_error: 'status-error', not_found: 'status-warn', unknown: 'status-unknown',
   };
   const KG_HINT = {
@@ -31,8 +33,9 @@
     running: 'آخر تشغيل للـ Notebook يعمل الآن على Kaggle',
     complete: 'آخر تشغيل للـ Notebook اكتمل بنجاح على Kaggle',
     error: 'آخر تشغيل للـ Notebook على Kaggle انتهى بخطأ',
-    cancelAcknowledged: 'تم إلغاء آخر تشغيل للـ Notebook',
-    cancelRequested: 'إلغاء آخر تشغيل للـ Notebook قيد التنفيذ',
+    cancelacknowledged: 'تم إلغاء آخر تشغيل للـ Notebook',
+    cancelrequested: 'إلغاء آخر تشغيل للـ Notebook قيد التنفيذ',
+    queuedstale: 'جلسة قديمة عالقة في طابور Kaggle منذ أكثر من 24 ساعة دون بدء — غالباً مهجورة، ويمكن تشغيل نسخة جديدة الآن',
     auth_error: 'Kaggle رفض مفتاح الحساب (KGAT)',
     not_found: 'لم يُعثر على الـ Notebook لهذا الحساب',
     unknown: 'لم تُقرأ حالة الـ Notebook من Kaggle بعد',
@@ -190,11 +193,23 @@
     pill.classList.toggle('pill-off', !ok);
     $('#conn-text').textContent = ok ? 'الخادم متصل' : 'انقطع الاتصال';
   }
+  function renderStateSync(d) {
+    const el = $('#state-sync-text');
+    if (!el) return;
+    const s = (d && d.state_sync) || null;
+    if (!s || !s.enabled) {
+      el.textContent = 'الحفظ الدائم: غير متاح';
+      return;
+    }
+    const lastOk = s.last_ok ? fmtTime(s.last_ok) : '—';
+    el.textContent = `الحفظ الدائم: متصل${s.last_ok ? ' · آخر: ' + lastOk : ''}`;
+  }
 
   // -------------------------------------------------------------- render
   function render() {
     const d = S.data;
     if (!d) return;
+    renderStateSync(d);
     setText($('#api-base'), 'api-base', d.api_base_url || '—');
     setText($('#active-name'), 'active-name', d.active ? d.active.username : 'لا يوجد وكيل جاهز');
     setText($('#active-model'), 'active-model', d.active ? (d.active.model || '—') : '—');
@@ -281,7 +296,11 @@
 
     const nowS = serverNow();
     let timingHtml = '';
-    if (kgStatus === 'queued' && kg.queue_since) {
+    if (kgStatus === 'queuedstale') {
+      const staleVersions = Array.isArray(kg.stale_active_versions) ? kg.stale_active_versions : [];
+      const staleTxt = staleVersions.length ? ` (نسخ: <bdi dir="ltr">${esc(staleVersions.join(', '))}</bdi>)` : '';
+      timingHtml = `<span class="tile-sub timing-line">⏸ جلسة عالقة في طابور Kaggle منذ أكثر من 24 ساعة دون بدء${staleTxt} — غالباً لن تبدأ أبداً. يمكنك الآن الضغط على «تشغيل الكل» لإنشاء تشغيل جديد حقيقي، أو إيقافها من صفحة Kaggle أولاً.</span>`;
+    } else if (kgStatus === 'queued' && kg.queue_since) {
       const elapsed = Math.max(0, nowS - Number(kg.queue_since));
       const est = Number(kg.queue_est_wait_seconds || 0);
       const remain = Math.max(0, est - elapsed);
@@ -292,6 +311,10 @@
       const limit = Number(kg.session_limit_seconds || 43200);
       const remain = Math.max(0, limit - elapsed);
       timingHtml = `<span class="tile-sub timing-line">⚙️ يعمل منذ <bdi dir="ltr">${esc(fmtDur(elapsed))}</bdi> — متبقٍ من حد الجلسة (12س) <bdi dir="ltr"><b>${esc(fmtDur(remain))}</b></bdi></span>`;
+    }
+    if (kg.queue_position != null && timingHtml) {
+      const posLine = `الرقم في الطابور: <b>#${esc(fmtNum(kg.queue_position))}</b>`;
+      timingHtml = `<span class="tile-sub timing-line">${posLine}</span>${timingHtml}`;
     }
 
     let quotaTile = '';

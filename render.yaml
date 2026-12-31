@@ -36,6 +36,8 @@ services:
         sync: false
       - key: DASHBOARD_TOKEN
         sync: false
+      - key: HF_TOKEN
+        sync: false
       - key: EMBED_NGROK
         value: "1"
       - key: DATA_DIR

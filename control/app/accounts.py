@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import statistics
 import time
 from dataclasses import asdict, dataclass, field
@@ -27,6 +28,29 @@ VERSION_SCAN_DEPTH = 20
 VERSION_SCAN_SECONDS = 45.0
 QUEUE_HISTORY_LIMIT = 20
 ACTIVE_STATUSES = {"queued", "running", "cancelrequested"}
+# نسخة في الطابور منذ زمن أكبر من هذا لا تعتبر جلسة نشطة (قد لا تبدأ أبداً)
+STUCK_QUEUE_SECONDS = 24 * 3600
+QUEUED_STALE = "queuedstale"
+QUEUE_POSITION_RE = re.compile(r"position in the queue is\s*([\d,]+)", re.I)
+
+
+def _canon_status(value) -> str:
+    """يوحّد صيغ حالة Kaggle: cancelAcknowledged / cancel_acknowledged → cancelacknowledged."""
+    return str(value or "").strip().lower().replace("_", "").replace(" ", "").replace("-", "")
+
+
+def extract_queue_position(text) -> int | None:
+    """يستخرج رقم الترتيب من رسالة Kaggle:
+    'Waiting for the next available notebook. Your position in the queue is 2159.'"""
+    if not text:
+        return None
+    m = QUEUE_POSITION_RE.search(str(text))
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
 
 
 def _duration_seconds(value) -> float | None:
@@ -86,6 +110,7 @@ class AccountStatus:
     # ---- الطابور والجلسة ----
     active_version: str | None = None
     other_active_versions: list[str] = field(default_factory=list)
+    stale_active_versions: list[str] = field(default_factory=list)
     latest_version: int | None = None
     queue_since: float | None = None
     run_since: float | None = None
@@ -94,6 +119,7 @@ class AccountStatus:
     queue_est_remaining_seconds: float | None = None
     queue_samples: int = 0
     queue_last_wait_seconds: float | None = None
+    queue_position: int | None = None
     run_elapsed_seconds: float | None = None
     run_remaining_seconds: float | None = None
     session_limit_seconds: int = SESSION_LIMIT_SECONDS
@@ -105,13 +131,15 @@ class AccountStatus:
 class KaggleMonitor:
     """Polls the Kaggle API for each configured account (token stays server-side)."""
 
-    def __init__(self, accounts: list[Account], interval: int = 20, data_dir: Path | None = None):
+    def __init__(self, accounts: list[Account], interval: int = 20, data_dir: Path | None = None,
+                 state_sync=None):
         self.accounts = accounts
         self.interval = max(8, int(interval))
         self.status: dict[str, AccountStatus] = {
             a.key: AccountStatus(key=a.key, username=a.username) for a in accounts
         }
         self.data_dir = Path(data_dir) if data_dir else None
+        self._state_sync = state_sync
         self._task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
         self._poll_lock = asyncio.Lock()
@@ -119,9 +147,62 @@ class KaggleMonitor:
         self._meta_cache: dict[str, tuple[float, dict]] = {}
         self._scans: dict[str, dict] = {}
         self._active_label: dict[str, str | None] = {}
+        self._queue_position_hints: dict[str, int] = {}
+        self._empty_streak: dict[str, int] = {}
         self.queue_history: dict[str, list[float]] = {}
         self.tracking: dict[str, dict] = {}
         self._load_persisted()
+
+    def _version_stuck(self, key: str, label: str, status: str = "queued") -> bool:
+        """هل النسخة المذكورة في الطابور منذ زمن أكبر من STUCK_QUEUE_SECONDS؟"""
+        if _canon_status(status) != "queued":
+            return False
+        try:
+            since = None
+            tr = self.tracking.get(key) or {}
+            if tr.get("queue_since"):
+                since = float(tr["queue_since"])
+            if since is None:
+                st = self.status.get(key)
+                if st is not None and st.queue_since:
+                    since = float(st.queue_since)
+            if not since:
+                return False
+            return (time.time() - since) > STUCK_QUEUE_SECONDS
+        except Exception:
+            return False
+
+    def mark_submitted(self, key: str, version_label: str | None = None,
+                       queue_position: int | None = None) -> None:
+        """يُعيد ضبط مؤقّت الطابور عند تشغيل جديد فعلي (يُستدعى بعد نجاح Save & Run All)."""
+        k = str(key)
+        now = time.time()
+        self.tracking[k] = {
+            "status": "queued",
+            "queue_since": now,
+            "run_since": None,
+            "active_version": version_label,
+        }
+        self._save_tracking()
+        if version_label:
+            self._active_label[k] = version_label
+        self._scans.pop(k, None)
+        self._meta_cache.pop(k, None)
+        self._empty_streak[k] = 0
+        if queue_position is not None:
+            self._queue_position_hints[k] = int(queue_position)
+        st = self.status.get(k)
+        if st is not None:
+            st.kernel_status = "queued"
+            st.queue_since = now
+            st.run_since = None
+            if version_label:
+                st.active_version = version_label
+
+    def set_queue_position(self, key: str, pos: int) -> None:
+        """يُضيف رقم ترتيب الطابور (إن كان معروفاً) لحساب معين."""
+        if pos is not None:
+            self._queue_position_hints[str(key)] = int(pos)
 
     # ------------------------------------------------------------ persistence
     @property
@@ -156,12 +237,15 @@ class KaggleMonitor:
                             "status": str(value.get("status") or ""),
                             "queue_since": value.get("queue_since"),
                             "run_since": value.get("run_since"),
+                            "active_version": value.get("active_version"),
                         }
 
     def _save_history(self) -> None:
         if self._history_path is not None:
             try:
                 write_json(self._history_path, self.queue_history)
+                if self._state_sync is not None:
+                    self._state_sync.notify(self._history_path.name)
             except Exception:
                 pass
 
@@ -169,6 +253,8 @@ class KaggleMonitor:
         if self._tracking_path is not None:
             try:
                 write_json(self._tracking_path, self.tracking)
+                if self._state_sync is not None:
+                    self._state_sync.notify(self._tracking_path.name)
             except Exception:
                 pass
 
@@ -248,7 +334,10 @@ class KaggleMonitor:
         try:
             r = await client.get(f"{KAGGLE_API}/kernels/status", params=params, headers=headers)
             if r.status_code == 200:
-                return str((r.json() or {}).get("status") or "").strip().lower()
+                pos = extract_queue_position(r.text)
+                if pos is not None:
+                    self._queue_position_hints[acc.key] = pos
+                return _canon_status((r.json() or {}).get("status"))
             if r.status_code in (401, 403):
                 return "__auth__"
             if r.status_code == 404:
@@ -257,8 +346,23 @@ class KaggleMonitor:
         except Exception:
             return ""
 
+    def _partition_active(self, key: str, raw: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+        """يفصل الجلسات النشطة الطازجة عن العالقة في الطابور (> STUCK_QUEUE_SECONDS)."""
+        fresh: dict[str, str] = {}
+        stale: dict[str, str] = {}
+        for lab, st in raw.items():
+            if st == "queued" and self._version_stuck(key, lab, st):
+                stale[lab] = st
+            else:
+                fresh[lab] = st
+        return fresh, stale
+
     async def scan_active(self, account: Account, force: bool = False) -> dict:
-        """يحدد حالة الجلسة الحقيقية النشطة للحساب (بأي إصدار) مع فحص الإصدارات الأخيرة عند اللزوم."""
+        """يحدد حالة الجلسة الحقيقية النشطة للحساب (بأي إصدار) مع فحص الإصدارات الأخيرة عند اللزوم.
+
+        الجلسة العالقة في الطابور منذ أكثر من STUCK_QUEUE_SECONDS تُصنّف stale:
+        لا تظهر كـ queued نشطة ولا تمنع تشغيل نسخة جديدة (effective = queuedstale).
+        """
         now = time.time()
         client = await self._get_client()
         headers = {"Authorization": f"Bearer {account.token}"}
@@ -266,61 +370,65 @@ class KaggleMonitor:
         latest_status = await self._fetch_status(client, account, headers, None)
         latest = int(meta.get("latest_version") or 0)
 
+        raw: dict[str, str] = {}
+
         # جلسة الإصدار الأحدث نفسه نشطة؟
-        if latest_status in ACTIVE_STATUSES:
-            lab = f"v{latest}" if latest else None
-            if lab:
-                self._active_label[account.key] = lab
+        if latest_status in ACTIVE_STATUSES and latest > 0:
+            raw[f"v{latest}"] = latest_status
+        else:
+            # جلسة أقدم معروفة من فحص سابق؟
+            label = self._active_label.get(account.key)
+            if label and not force:
+                st = await self._fetch_status(client, account, headers, label)
+                if st in ACTIVE_STATUSES:
+                    raw[label] = st
+                else:
+                    self._active_label[account.key] = None
+
+        scanned = False
+        if not raw:
+            if not force:
+                cached = self._scans.get(account.key)
+                if (cached and cached.get("latest_version") == latest
+                        and now - cached.get("ts", 0) < VERSION_SCAN_SECONDS
+                        and not cached.get("active") and not cached.get("stale_active")):
+                    return cached
+            # فحص الإصدارات الأخيرة للعثور على جلسة queued/running تابعة لإصدار أقدم
+            if latest > 0:
+                labels = [f"v{v}" for v in range(max(1, latest - VERSION_SCAN_DEPTH + 1), latest + 1)]
+                results = await asyncio.gather(
+                    *[self._fetch_status(client, account, headers, lab) for lab in labels],
+                    return_exceptions=True,
+                )
+                for lab, st in zip(labels, results):
+                    if isinstance(st, str) and st in ACTIVE_STATUSES:
+                        raw[lab] = st
+            scanned = True
+
+        # إن كانت أحدث حالة نشطة لكن رقم الإصدار غير معروف، احتفظ بها كحالة فعّالة
+        if not raw and latest_status in ACTIVE_STATUSES:
             scan = {
                 "ts": now, "latest_version": latest, "latest_status": latest_status,
-                "active": ({lab: latest_status} if lab else {}),
-                "active_label": lab, "effective_status": latest_status,
-                "meta": meta, "scanned": False,
+                "active": {}, "stale_active": {}, "active_label": None,
+                "effective_status": latest_status, "meta": meta, "scanned": scanned,
             }
             self._scans[account.key] = scan
             return scan
 
-        # جلسة أقدم معروفة من فحص سابق؟
-        label = self._active_label.get(account.key)
-        if label and not force:
-            st = await self._fetch_status(client, account, headers, label)
-            if st in ACTIVE_STATUSES:
-                cached = self._scans.get(account.key) or {}
-                active = dict(cached.get("active") or {})
-                active[label] = st
-                return {
-                    "ts": now, "latest_version": latest, "latest_status": latest_status,
-                    "active": active, "active_label": label, "effective_status": st,
-                    "meta": meta, "scanned": False,
-                }
-            self._active_label[account.key] = None
-
-        if not force:
-            cached = self._scans.get(account.key)
-            if (cached and cached.get("latest_version") == latest
-                    and now - cached.get("ts", 0) < VERSION_SCAN_SECONDS
-                    and not cached.get("active")):
-                return cached
-
-        # فحص الإصدارات الأخيرة للعثور على جلسة queued/running تابعة لإصدار أقدم
-        active: dict[str, str] = {}
-        if latest > 0:
-            labels = [f"v{v}" for v in range(max(1, latest - VERSION_SCAN_DEPTH + 1), latest + 1)]
-            results = await asyncio.gather(
-                *[self._fetch_status(client, account, headers, lab) for lab in labels],
-                return_exceptions=True,
-            )
-            for lab, st in zip(labels, results):
-                if isinstance(st, str) and st in ACTIVE_STATUSES:
-                    active[lab] = st
-        active_label, effective = _pick_active(active)
+        fresh, stale = self._partition_active(account.key, raw)
+        active_label, effective = _pick_active(fresh)
+        if effective is None and stale:
+            effective = QUEUED_STALE
         if effective is None:
             effective = latest_status
-        self._active_label[account.key] = active_label
+        if active_label:
+            self._active_label[account.key] = active_label
+        elif not stale:
+            self._active_label[account.key] = None
         scan = {
             "ts": now, "latest_version": latest, "latest_status": latest_status,
-            "active": active, "active_label": active_label,
-            "effective_status": effective, "meta": meta, "scanned": True,
+            "active": fresh, "stale_active": stale, "active_label": active_label,
+            "effective_status": effective, "meta": meta, "scanned": scanned,
         }
         self._scans[account.key] = scan
         return scan
@@ -346,23 +454,45 @@ class KaggleMonitor:
             new.kernel_status = "not_found"
             new.error = "لم يتم العثور على هذا الـ notebook لهذا الحساب"
         else:
-            effective = str(scan.get("effective_status") or "")
+            effective = _canon_status(scan.get("effective_status") or "")
             if effective:
+                self._empty_streak[acc.key] = 0
                 new.kernel_status = effective
-            elif previous is not None and previous.kernel_status:
-                new.kernel_status = previous.kernel_status
             else:
-                new.kernel_status = "unknown"
+                # Kaggle لم يُرجع حالة هذه المرة: احتفظ بالسابقة مؤقتاً فقط،
+                # وبعد 3 فحوص فارغة متتالية اعتبر الحالة غير معروفة حتى لا تتجمد الواجهة للأبد.
+                streak = self._empty_streak.get(acc.key, 0) + 1
+                self._empty_streak[acc.key] = streak
+                if previous is not None and previous.kernel_status and streak < 3:
+                    new.kernel_status = previous.kernel_status
+                else:
+                    new.kernel_status = "unknown"
+                    new.error = "Kaggle لم يُرجع حالة للـ notebook في آخر فحص"
             if effective not in ACTIVE_STATUSES and scan.get("latest_status") not in ("", "__auth__", "__notfound__"):
                 new.error = None
 
         if new.kernel_status not in ("auth_error", "not_found"):
-            new.active_version = scan.get("active_label")
-            active = scan.get("active") or {}
-            new.other_active_versions = sorted(
-                (lab for lab in active if lab != new.active_version),
-                key=lambda x: int(str(x).lstrip("v") or 0),
+            preserved = (
+                not scan.get("active") and not scan.get("stale_active")
+                and previous is not None and new.kernel_status == previous.kernel_status
+                and new.kernel_status in ACTIVE_STATUSES
             )
+            if preserved:
+                new.active_version = previous.active_version
+                new.other_active_versions = list(previous.other_active_versions or [])
+                new.stale_active_versions = list(previous.stale_active_versions or [])
+            else:
+                new.active_version = scan.get("active_label")
+                active = scan.get("active") or {}
+                new.other_active_versions = sorted(
+                    (lab for lab in active if lab != new.active_version),
+                    key=lambda x: int(str(x).lstrip("v") or 0),
+                )
+                stale_active = scan.get("stale_active") or {}
+                new.stale_active_versions = sorted(
+                    stale_active.keys(),
+                    key=lambda x: int(str(x).lstrip("v") or 0),
+                )
             try:
                 new.latest_version = int(scan.get("latest_version") or 0) or None
             except (TypeError, ValueError):
@@ -422,19 +552,28 @@ class KaggleMonitor:
     def _apply_timing(self, key: str, st: AccountStatus) -> None:
         now = time.time()
         prev = self.tracking.get(key) or {}
-        status = (st.kernel_status or "").lower()
-        prev_status = str(prev.get("status") or "").lower()
+        status = _canon_status(st.kernel_status)
+        prev_status = _canon_status(prev.get("status") or "")
         tr = {
             "status": status,
             "queue_since": prev.get("queue_since"),
             "run_since": prev.get("run_since"),
+            "active_version": prev.get("active_version"),
         }
         changed = status != prev_status
         if status == "queued":
-            if prev_status != "queued" or not tr.get("queue_since"):
+            label_changed = bool(
+                st.active_version and tr.get("active_version")
+                and st.active_version != tr.get("active_version")
+            )
+            if prev_status != "queued" or not tr.get("queue_since") or label_changed:
                 tr["queue_since"] = now
                 tr["run_since"] = None
                 changed = True
+            if st.active_version:
+                if tr.get("active_version") != st.active_version:
+                    changed = True
+                tr["active_version"] = st.active_version
         elif status == "running":
             if prev_status == "queued" and tr.get("queue_since"):
                 wait = now - float(tr["queue_since"])
@@ -447,11 +586,21 @@ class KaggleMonitor:
                 tr["run_since"] = now
                 changed = True
             tr["queue_since"] = None
-        elif status in ("complete", "error", "cancelacknowledged", "cancelrequested", "newscript", "new_script"):
+            if st.active_version:
+                tr["active_version"] = st.active_version
+        elif status in (
+            "complete", "error", "cancelacknowledged", "cancelrequested",
+            "newscript", QUEUED_STALE, "unknown", "auth_error", "notfound",
+        ):
+            # حالات نهائية/عالقة/غير معروفة: أوقف المؤقّتات حتى لا تستمر العدّادات للأبد
             if tr.get("queue_since") is not None or tr.get("run_since") is not None:
                 tr["queue_since"] = None
                 tr["run_since"] = None
                 changed = True
+            if status in ("complete", "error", "cancelacknowledged", "newscript", "unknown"):
+                if tr.get("active_version") is not None:
+                    tr["active_version"] = None
+                    changed = True
         self.tracking[key] = tr
         if changed:
             self._save_tracking()
@@ -461,6 +610,7 @@ class KaggleMonitor:
         st.queue_samples = len(hist)
         st.queue_last_wait_seconds = hist[-1] if hist else None
         st.queue_est_wait_seconds = est
+        st.queue_position = self._queue_position_hints.get(key) if status == "queued" else None
         st.queue_since = tr.get("queue_since")
         st.run_since = tr.get("run_since")
         now = time.time()

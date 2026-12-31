@@ -20,9 +20,10 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .accounts import KaggleMonitor
+from .accounts import KaggleMonitor, extract_queue_position
 from .config import Account, settings
 from .hub import AgentHub, NoAgentError
+from .state_sync import StateSync
 from .store import read_json, write_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,6 +31,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 hub: AgentHub | None = None
 monitor: KaggleMonitor | None = None
 ui_state_path: Path = settings.data_dir / "ui_state.json"
+state_sync: StateSync | None = None
 
 PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
 CORS_HEADERS = {
@@ -40,11 +42,31 @@ CORS_HEADERS = {
 }
 
 
+def _hub_state_snapshot(hub: AgentHub) -> dict:
+    """نسخة مستمرة للحالة في hub (أحداث، طلبات، إحصاءات، تفضيل، أوامر إيقاف معلقة)."""
+    return {
+        "preferred": hub.preferred,
+        "sticky_active": hub.sticky_active,
+        "pending_stop": sorted(hub.pending_stop),
+        "totals": {
+            "requests": hub.total_requests,
+            "failovers": hub.total_failovers,
+        },
+        "events": list(hub.events),
+        "request_log": list(hub.request_log),
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global hub, monitor, ui_state_path
+    global hub, monitor, ui_state_path, state_sync
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     ui_state_path = settings.data_dir / "ui_state.json"
+
+    state_sync = StateSync(data_dir=settings.data_dir)
+    restored = state_sync.restore() if state_sync.enabled else {"restored": [], "checked": 0}
+    if state_sync.enabled and restored.get("restored"):
+        print(f"state_sync: restored {len(restored['restored'])} files from HF dataset", flush=True)
 
     hub = AgentHub(settings)
     saved = read_json(ui_state_path, {}) or {}
@@ -53,19 +75,77 @@ async def lifespan(app: FastAPI):
         pref = "auto"
     hub.preferred = pref
 
-    monitor = KaggleMonitor(settings.accounts, settings.kaggle_poll_seconds, data_dir=settings.data_dir)
+    # استعادة حالة الـhub المحفوظة (أحداث/طلبات/إجماليات/طلب إيقاف معلق) إن وُجدت
+    try:
+        hs = read_json(settings.data_dir / "hub_state.json", {}) or {}
+        if isinstance(hs, dict):
+            if isinstance(hs.get("events"), list):
+                for _e in reversed(hs["events"]):
+                    hub.events.appendleft(_e)
+            if isinstance(hs.get("request_log"), list):
+                for _r in reversed(hs["request_log"]):
+                    hub.request_log.appendleft(_r)
+            totals = hs.get("totals") or {}
+            if isinstance(totals, dict):
+                hub.total_requests = int(totals.get("requests") or 0)
+                hub.total_failovers = int(totals.get("failovers") or 0)
+            if hs.get("sticky_active") and settings.account(str(hs["sticky_active"])) is not None:
+                hub.sticky_active = str(hs["sticky_active"])
+            if isinstance(hs.get("pending_stop"), list):
+                hub.pending_stop.update(str(x) for x in hs["pending_stop"])
+            if hs.get("preferred") and settings.account(str(hs["preferred"])) is not None:
+                hub.preferred = str(hs["preferred"])
+    except Exception:
+        pass
+
+    monitor = KaggleMonitor(
+        settings.accounts,
+        settings.kaggle_poll_seconds,
+        data_dir=settings.data_dir,
+        state_sync=state_sync,
+    )
     app.state.hub = hub
     app.state.monitor = monitor
 
     hub.event("تم تشغيل خادم التحكم", "success")
     monitor.start()
     hub.start_watchdog()
+    hub_task = None
+    if state_sync is not None and state_sync.enabled:
+        state_sync.start()
+        hub_state_path = settings.data_dir / "hub_state.json"
+        last_sig = None
+
+        async def _hub_persist_loop() -> None:
+            nonlocal last_sig
+            while True:
+                await asyncio.sleep(5.0)
+                snap = _hub_state_snapshot(hub)
+                sig = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+                if sig != last_sig:
+                    last_sig = sig
+                    write_json(hub_state_path, snap)
+                    state_sync.notify("hub_state.json")
+
+        hub_task = asyncio.create_task(_hub_persist_loop())
+    if restored.get("restored"):
+        hub.event(f"استعادة الحالة من الـ backup: {len(restored['restored'])} ملفات", "info")
     try:
         yield
     finally:
+        if hub_task is not None:
+            hub_task.cancel()
+            try:
+                await hub_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         if monitor is not None:
             monitor.stop()
             await monitor.aclose()
+        if state_sync is not None:
+            await state_sync.aclose()
         if hub is not None:
             await hub.shutdown()
 
@@ -119,6 +199,7 @@ STATUS_LABEL_AR = {
     "queued": "في الانتظار",
     "running": "قيد التشغيل",
     "cancelrequested": "إلغاء قيد التنفيذ",
+    "queuedstale": "عالقة في الطابور",
 }
 _ACCOUNT_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -138,21 +219,9 @@ async def fetch_kaggle_status(account: Account) -> str:
     if monitor is not None:
         try:
             scan = await monitor.scan_active(account, force=True)
-            active = scan.get("active") or {}
-            if active:
-                def _rank(item):
-                    label, status = item
-                    try:
-                        num = int(str(label).lstrip("v"))
-                    except ValueError:
-                        num = 0
-                    return (1 if status == "running" else 0, num)
-                _, status = max(active.items(), key=_rank)
-                if status:
-                    return status
-            latest = str(scan.get("latest_status") or "")
-            if latest and not latest.startswith("__"):
-                return latest
+            effective = str(scan.get("effective_status") or "").strip().lower()
+            if effective and not effective.startswith("__"):
+                return effective
         except Exception:
             pass
     try:
@@ -167,7 +236,8 @@ async def fetch_kaggle_status(account: Account) -> str:
                 },
             )
             if r.status_code == 200:
-                return str((r.json() or {}).get("status") or "").strip().lower()
+                raw_st = str((r.json() or {}).get("status") or "").strip().lower()
+                return raw_st.replace("_", "").replace(" ", "").replace("-", "")
     except Exception:
         pass
     return ""
@@ -177,6 +247,12 @@ async def stop_account_sessions(account: Account, wait_seconds: float = 60.0) ->
     """إيقاف جلسة الحساب: أمر stop للوكيل (ينهي حلقة البقاء) ثم انتظار خروج الجلسة من Kaggle."""
     status0 = await fetch_kaggle_status(account)
     agent = hub.sessions.get(account.key) if hub is not None else None
+    if status0 == "queuedstale" and agent is None:
+        hub.clear_pending_stop(account.key) if hub is not None else None
+        return False, (
+            "الجلسة الوحيدة في Kaggle عالقة في الطابور منذ أكثر من 24 ساعة ولا يمكن إلغاؤها عبر API — "
+            "أوقفها من صفحة Kaggle (Active Events ← Stop) أو شغّل نسخة جديدة من زر «تشغيل الكل»"
+        )
     if status0 not in ACTIVE_KAGGLE_STATUSES and agent is None:
         hub.clear_pending_stop(account.key) if hub is not None else None
         return False, "لا توجد جلسة نشطة لهذا الحساب"
@@ -308,6 +384,13 @@ async def _run_all_locked(account: Account) -> tuple[bool, str]:
             for key in ("isPrivate", "enableGpu", "enableTpu", "enableInternet"):
                 if isinstance(md.get(key), bool):
                     payload[key] = md[key]
+            shape = str(md.get("machineShape") or "").strip()
+            payload["machineShape"] = (
+                shape if shape and shape.lower() not in ("none", "null") else "NvidiaTeslaT4"
+            )
+            for key in ("isPrivate", "enableGpu", "enableInternet"):
+                if not isinstance(payload.get(key), bool):
+                    payload[key] = True
             for key in (
                 "datasetDataSources",
                 "kernelDataSources",
@@ -331,6 +414,12 @@ async def _run_all_locked(account: Account) -> tuple[bool, str]:
         if detail:
             msg += f" — {detail[:160]}"
         return False, msg
+    queue_pos = extract_queue_position(resp.text)
+    queue_note = ""
+    if queue_pos is not None:
+        if monitor is not None:
+            monitor.set_queue_position(account.key, queue_pos)
+        queue_note = f" — في طابور Kaggle (الترتيب #{queue_pos})"
     try:
         saved = resp.json() or {}
     except Exception:
@@ -338,8 +427,16 @@ async def _run_all_locked(account: Account) -> tuple[bool, str]:
     if saved.get("error"):
         return False, f"فشل تشغيل الـ notebook عبر API — {str(saved.get('error'))[:160]}"
     ver = saved.get("versionNumber")
+    if monitor is not None:
+        ver_label = None
+        try:
+            if ver is not None:
+                ver_label = f"v{int(ver)}"
+        except (TypeError, ValueError):
+            ver_label = None
+        monitor.mark_submitted(account.key, ver_label, queue_pos)
     suffix = f" (الإصدار {ver})" if ver else ""
-    return True, f"تم بدء تشغيل الـ notebook عبر Kaggle API{suffix} — تابع الحالة في بطاقة الحساب"
+    return True, f"تم بدء تشغيل الـ notebook عبر Kaggle API{suffix}{queue_note} — تابع الحالة في بطاقة الحساب"
 
 
 # --------------------------------------------------------------- static / UI
@@ -411,6 +508,7 @@ async def api_state():
             "failovers": hub.total_failovers,
             "ready_agents": len(hub.ready_sessions()),
         },
+        "state_sync": (state_sync.status if state_sync is not None else None),
     }
 
 
@@ -426,6 +524,8 @@ async def api_policy(request: Request):
     hub.preferred = policy
     hub.sticky_active = None
     write_json(ui_state_path, {"preferred": policy})
+    if state_sync is not None and state_sync.enabled:
+        state_sync.notify("ui_state.json")
     label = "تلقائي" if policy == "auto" else policy
     hub.event(f"تم تغيير سياسة التوجيه إلى: {label}", "info")
     return {"ok": True, "policy": policy}

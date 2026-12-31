@@ -603,11 +603,19 @@ class KaggleMonitor:
             tr["queue_since"] = None
             if st.active_version:
                 tr["active_version"] = st.active_version
+        elif status == QUEUED_STALE:
+            # الجلسة ما زالت queued في Kaggle لكنها عالقة: احتفظ بـ queue_since —
+            # هو دليل العُلق الذي يمنعها من العودة كـ queued طازجة بمؤقّت جديد (تذبذب).
+            if tr.get("run_since") is not None:
+                tr["run_since"] = None
+                changed = True
+            if st.active_version:
+                tr["active_version"] = st.active_version
         elif status in (
             "complete", "error", "cancelacknowledged", "cancelrequested",
-            "newscript", QUEUED_STALE,
+            "newscript",
         ):
-            # حالات نهائية/عالقة مؤكدة من Kaggle: أوقف المؤقّتات حتى لا تستمر العدّادات للأبد.
+            # حالات نهائية مؤكدة من Kaggle: أوقف المؤقّتات حتى لا تستمر العدّادات للأبد.
             # أما unknown/auth_error/not_found فهي «لا نعرف» — نحتفظ بالمؤقّتات السابقة كما هي.
             if tr.get("queue_since") is not None or tr.get("run_since") is not None:
                 tr["queue_since"] = None

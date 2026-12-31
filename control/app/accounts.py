@@ -463,8 +463,15 @@ class KaggleMonitor:
                 # وبعد 3 فحوص فارغة متتالية اعتبر الحالة غير معروفة حتى لا تتجمد الواجهة للأبد.
                 streak = self._empty_streak.get(acc.key, 0) + 1
                 self._empty_streak[acc.key] = streak
-                if previous is not None and previous.kernel_status and streak < 3:
-                    new.kernel_status = previous.kernel_status
+                prev_name = (previous.kernel_status if previous is not None else "") or ""
+                if not prev_name:
+                    prev_name = _canon_status((self.tracking.get(acc.key) or {}).get("status") or "")
+                if prev_name and streak < 3:
+                    new.kernel_status = (
+                        "auth_error" if prev_name == "autherror"
+                        else "not_found" if prev_name == "notfound"
+                        else prev_name
+                    )
                 else:
                     new.kernel_status = "unknown"
                     new.error = "Kaggle لم يُرجع حالة للـ notebook في آخر فحص"
@@ -474,13 +481,21 @@ class KaggleMonitor:
         if new.kernel_status not in ("auth_error", "not_found"):
             preserved = (
                 not scan.get("active") and not scan.get("stale_active")
-                and previous is not None and new.kernel_status == previous.kernel_status
                 and new.kernel_status in ACTIVE_STATUSES
+                and previous is not None and new.kernel_status == previous.kernel_status
+            ) or (
+                not scan.get("active") and not scan.get("stale_active")
+                and new.kernel_status in ACTIVE_STATUSES
+                and bool((self.tracking.get(acc.key) or {}).get("active_version"))
             )
             if preserved:
-                new.active_version = previous.active_version
-                new.other_active_versions = list(previous.other_active_versions or [])
-                new.stale_active_versions = list(previous.stale_active_versions or [])
+                new.active_version = (
+                    (previous.active_version if previous is not None else None)
+                    or (self.tracking.get(acc.key) or {}).get("active_version")
+                )
+                if previous is not None and previous.kernel_status == new.kernel_status:
+                    new.other_active_versions = list(previous.other_active_versions or [])
+                    new.stale_active_versions = list(previous.stale_active_versions or [])
             else:
                 new.active_version = scan.get("active_label")
                 active = scan.get("active") or {}
@@ -566,7 +581,7 @@ class KaggleMonitor:
                 st.active_version and tr.get("active_version")
                 and st.active_version != tr.get("active_version")
             )
-            if prev_status != "queued" or not tr.get("queue_since") or label_changed:
+            if prev_status not in ("queued", "unknown") or not tr.get("queue_since") or label_changed:
                 tr["queue_since"] = now
                 tr["run_since"] = None
                 changed = True
@@ -590,9 +605,10 @@ class KaggleMonitor:
                 tr["active_version"] = st.active_version
         elif status in (
             "complete", "error", "cancelacknowledged", "cancelrequested",
-            "newscript", QUEUED_STALE, "unknown", "auth_error", "notfound",
+            "newscript", QUEUED_STALE,
         ):
-            # حالات نهائية/عالقة/غير معروفة: أوقف المؤقّتات حتى لا تستمر العدّادات للأبد
+            # حالات نهائية/عالقة مؤكدة من Kaggle: أوقف المؤقّتات حتى لا تستمر العدّادات للأبد.
+            # أما unknown/auth_error/not_found فهي «لا نعرف» — نحتفظ بالمؤقّتات السابقة كما هي.
             if tr.get("queue_since") is not None or tr.get("run_since") is not None:
                 tr["queue_since"] = None
                 tr["run_since"] = None

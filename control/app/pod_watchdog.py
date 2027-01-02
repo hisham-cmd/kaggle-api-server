@@ -5,8 +5,9 @@
 الجذري فارغاً، فيضيع ملف /post_start.sh القديم ولا يعمل Ollama/الوكيل أبداً
 حتى لو شُغّل البود من الكونسول. الحل على طبقتين:
 
-1. سكربت الإقلاع الكامل يعيش على الـ Network Volume الدائم
-   (/workspace-data/post_start.sh) — الموديلات والخدمات معه.
+1. سكربت الإقلاع الكامل (pod_post_start.sh بجانب هذا الملف) يحمله الـ watchdog
+   معه ويرفعه عند كل علاج إلى الـ Network Volume الدائم
+   (/workspace-data/post_start.sh) ثم يشغّله — الموديلات والخدمات على الـ volume.
 2. هذا الـ watchdog (جهة Render): كل فترة يتحقق من البود الذي يركّب نفس
    الـ volume؛ إن كان RUNNING ووكيل البود غير متصل حديثاً، ينفّذ السكربت
    عبر Runpod exec API (بشكل detached والسكربت نفسه idempotent ومقفل بـ flock).
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import httpx
 
@@ -27,6 +29,8 @@ from .hub import AgentHub
 
 RUNPOD_API = "https://api.runpod.io/v2"
 BOOT_SCRIPT = "/workspace-data/post_start.sh"
+_BOOT_SRC = Path(__file__).with_name("pod_post_start.sh")
+_HEREDOC_END = "POD_BOOT_EOS"
 BOOT_LOG = "/workspace-data/services/boot.log"
 GRACE_SECONDS = 120  # مهلة بعد إقلاع البود حتى يعمل الإقلاع الطبيعي بنفسه
 
@@ -53,6 +57,10 @@ class PodWatchdog:
         self.hub = hub
         self._task: asyncio.Task | None = None
         self._last_heal: dict[str, float] = {}
+        try:
+            self._boot_text: str | None = _BOOT_SRC.read_text(encoding="utf-8")
+        except OSError:
+            self._boot_text = None
 
     @property
     def enabled(self) -> bool:
@@ -127,13 +135,7 @@ class PodWatchdog:
             return
         self._last_heal[pod_id] = now
 
-        # تحديث POD_ID في runpod.env أولاً: بعد إعادة إنشاء البود تبقى القيمة
-        # القديمة فيه، فيحاول autostop إيقاف بودٍ منتهٍ ولا يوقف الحالي أبداً.
-        command = (
-            f"sed -i 's|^POD_ID=.*|POD_ID={pod_id}|' /workspace-data/services/runpod.env 2>/dev/null; "
-            f"POD_ID={pod_id} nohup bash {BOOT_SCRIPT} "
-            f">>{BOOT_LOG} 2>&1 & echo heal-started"
-        )
+        command = self._heal_command(pod_id)
         async with httpx.AsyncClient(timeout=35) as client:
             resp = await client.post(
                 f"{RUNPOD_API}/pods/{pod_id}/exec",
@@ -144,6 +146,27 @@ class PodWatchdog:
         msg = f"بود Runpod [{pod_id}] يعمل لكن وكيله غير متصل — إعادة إقلاع تلقائية {'تمت' if ok else 'فشلت'} (HTTP {resp.status_code})"
         self.hub.event(msg, "warn" if ok else "error")
         print(f"pod_watchdog: heal exec for {pod_id} -> HTTP {resp.status_code}", flush=True)
+
+    def _heal_command(self, pod_id: str) -> str:
+        # تحديث POD_ID في runpod.env أولاً: بعد إعادة إنشاء البود تبقى القيمة
+        # القديمة فيه، فيحاول autostop إيقاف بودٍ منتهٍ ولا يوقف الحالي أبداً.
+        fix_id = (
+            f"sed -i 's|^POD_ID=.*|POD_ID={pod_id}|' "
+            f"/workspace-data/services/runpod.env 2>/dev/null; "
+        )
+        run = f"POD_ID={pod_id} nohup bash {BOOT_SCRIPT} >>{BOOT_LOG} 2>&1 & echo heal-started"
+        if not self._boot_text:
+            return fix_id + run
+        # رفع أحدث نسخة من سكربت الإقلاع إلى الـ volume قبل تشغيله، حتى لو
+        # غاب أصلاً أو قدم — لا خطوة يدوية على البود بعد اليوم.
+        text = self._boot_text.replace("\r\n", "\n")
+        if not text.endswith("\n"):
+            text += "\n"
+        return (
+            "mkdir -p /workspace-data/services && "
+            f"cat > {BOOT_SCRIPT} <<'{_HEREDOC_END}'\n{text}{_HEREDOC_END}\n"
+            f"chmod +x {BOOT_SCRIPT}; " + fix_id + run
+        )
 
     def _pod_agent_fresh(self) -> bool:
         """هل يوجد وكيل بود متصل حديثاً وجاهز؟ (يُميَّز بـ GPU A5000 أو اسم الموديل)"""

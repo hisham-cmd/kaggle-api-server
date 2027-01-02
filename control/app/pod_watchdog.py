@@ -127,7 +127,10 @@ class PodWatchdog:
             return
         self._last_heal[pod_id] = now
 
+        # تحديث POD_ID في runpod.env أولاً: بعد إعادة إنشاء البود تبقى القيمة
+        # القديمة فيه، فيحاول autostop إيقاف بودٍ منتهٍ ولا يوقف الحالي أبداً.
         command = (
+            f"sed -i 's|^POD_ID=.*|POD_ID={pod_id}|' /workspace-data/services/runpod.env 2>/dev/null; "
             f"POD_ID={pod_id} nohup bash {BOOT_SCRIPT} "
             f">>{BOOT_LOG} 2>&1 & echo heal-started"
         )

@@ -105,6 +105,14 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR") or (CONTROL_DIR / "data")).expanduser())
     kaggle_poll_seconds: int = field(default_factory=lambda: _env_int("KAGGLE_POLL_SECONDS", 20))
     agent_stale_seconds: int = field(default_factory=lambda: _env_int("AGENT_STALE_SECONDS", 45))
+    # Pod watchdog (Runpod): when a key exists, a RUNNING pod mounting this
+    # volume whose agent is not freshly connected gets its volume boot
+    # script re-run automatically. Never starts/creates pods by itself.
+    runpod_api_key: str = field(default_factory=lambda: _env("RUNPOD_API_KEY"))
+    runpod_volume_id: str = field(default_factory=lambda: _env("RUNPOD_VOLUME_ID", "fp9ctt4a16"))
+    pod_watchdog_interval_seconds: int = field(default_factory=lambda: _env_int("POD_WATCHDOG_INTERVAL_SECONDS", 60))
+    pod_heal_cooldown_seconds: int = field(default_factory=lambda: _env_int("POD_HEAL_COOLDOWN_SECONDS", 240))
+    pod_watchdog_disabled: bool = field(default_factory=lambda: _env("POD_WATCHDOG_ENABLED", "1") == "0")
     default_policy: str = field(default_factory=lambda: _env("PREFERRED_ACCOUNT", "auto"))
 
     def account(self, key: str) -> Account | None:

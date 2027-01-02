@@ -23,12 +23,14 @@ from fastapi.staticfiles import StaticFiles
 from .accounts import KaggleMonitor, extract_queue_position
 from .config import Account, settings
 from .hub import AgentHub, NoAgentError
+from .pod_watchdog import PodWatchdog
 from .state_sync import StateSync
 from .store import read_json, write_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 hub: AgentHub | None = None
+pod_watchdog: PodWatchdog | None = None
 monitor: KaggleMonitor | None = None
 ui_state_path: Path = settings.data_dir / "ui_state.json"
 state_sync: StateSync | None = None
@@ -59,7 +61,7 @@ def _hub_state_snapshot(hub: AgentHub) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global hub, monitor, ui_state_path, state_sync
+    global hub, pod_watchdog, monitor, ui_state_path, state_sync
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     ui_state_path = settings.data_dir / "ui_state.json"
 
@@ -110,6 +112,8 @@ async def lifespan(app: FastAPI):
     hub.event("تم تشغيل خادم التحكم", "success")
     monitor.start()
     hub.start_watchdog()
+    pod_watchdog = PodWatchdog(settings, hub)
+    pod_watchdog.start()
     hub_task = None
     if state_sync is not None and state_sync.enabled:
         state_sync.start()
@@ -146,6 +150,8 @@ async def lifespan(app: FastAPI):
             await monitor.aclose()
         if state_sync is not None:
             await state_sync.aclose()
+        if pod_watchdog is not None:
+            await pod_watchdog.stop()
         if hub is not None:
             await hub.shutdown()
 
